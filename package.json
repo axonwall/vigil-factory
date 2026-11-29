@@ -30,6 +30,7 @@
     "check": "npm run typecheck && npm run test"
   },
   "dependencies": {
+    "@muse-code/sdk": "1.4.25",
     "tsx": "^4.19.0"
   },
   "devDependencies": {

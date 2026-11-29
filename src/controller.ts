@@ -30,10 +30,14 @@
 
 import { resolve } from 'node:path';
 import type { CodingWorker, CurrentRun, DepsRecord, EnvRecord, GoalRecord, GroomRecord, ReviewRecord, RunHandle, RunRecord, RunResult, SecurityRecord, SimplifyRecord, Task, TokenUsage } from './types.ts';
-import { agentCredentials, backportLabelOn, claudeBin, epicGroomModel, githubTokenForAgents, goalModel, reviewModel, loadConfig, loadDotEnv, loadPrinciples, loadVerification, projectRoot, repoSlug, requireCursorApiKey, type FactoryConfig } from './config.ts';
+import { agentCredentials, backportLabelOn, agyBin, claudeBin, epicGroomModel, githubTokenForAgents, goalModel, museBin, reviewModel, loadConfig, loadDotEnv, loadPrinciples, loadVerification, projectRoot, repoSlug, requireCursorApiKey, type FactoryConfig } from './config.ts';
 import { RunBudgetExceeded } from './types.ts';
 import { CursorWorker } from './worker.ts';
 import { ClaudeCodeWorker } from './claudeCodeWorker.ts';
+import { MuseCodeWorker } from './museCodeWorker.ts';
+import { MuseQueueWorker } from './museQueueWorker.ts';
+import { AntigravityWorker } from './antigravityWorker.ts';
+import { EluvixWorker } from './eluvixWorker.ts';
 import { GitHubIssueSource } from './workSource.ts';
 import { FactoryState, ownPrs } from './state.ts';
 import { Telemetry } from './telemetry.ts';
@@ -107,7 +111,74 @@ export async function buildWorker(config: FactoryConfig): Promise<CodingWorker> 
       log(`claude-code worker: ${version}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
       return worker;
     }
+    case 'muse-code': {
+      const worker = new MuseCodeWorker({
+        ...common,
+        maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
+        bin: museBin(config),
+        workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
+        ghToken: githubTokenForAgents(),
+        maxSessions: config.worker.localMaxSessions ?? 1,
+      });
+      const checked = await worker.check();
+      log(`muse-code worker: ${checked}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
+      return worker;
+    }
+    case 'muse-queue': {
+      // A queue, not a runtime: nothing here runs the work. The worker writes
+      // it into queue/ under the deployment root for a Muse agent in session
+      // to drain; see museQueueWorker.ts.
+      const worker = new MuseQueueWorker({
+        repoUrl: config.repo.url,
+        startingRef: sha,
+        projectRoot,
+        queuePollMinutes: config.worker.queuePollMinutes ?? 5,
+      });
+      const checked = await worker.check();
+      log(`muse-queue worker: ${checked}; poll window ${config.worker.queuePollMinutes ?? 5} minutes`);
+      return worker;
+    }
+    case 'antigravity': {
+      const worker = new AntigravityWorker({
+        ...common,
+        maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
+        bin: agyBin(config),
+        workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
+        ghToken: githubTokenForAgents(),
+        maxSessions: config.worker.localMaxSessions ?? 1,
+      });
+      const checked = await worker.check();
+      log(`antigravity worker: ${checked}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
+      return worker;
+    }
+    case 'eluvix': {
+      // A stub: the gateway has no task-dispatch endpoint yet, so check()
+      // fails fast naming it rather than letting a tick pretend to run.
+      const worker = new EluvixWorker({
+        baseUrl: config.worker.eluvixBaseUrl ?? 'http://127.0.0.1:3588',
+        repoUrl: config.repo.url,
+        startingRef: sha,
+      });
+      await worker.check();
+      return worker;
+    }
   }
+}
+
+/**
+ * Whether untrusted code may run on this machine without a container of its
+ * own: `worker.containers` gives it one, and `worker.ephemeral` says this
+ * runner itself is freshly provisioned per tick — a GitHub-hosted Actions
+ * runner, thrown away with the tick — which is the same isolation property a
+ * Cursor VM has. PRECONDITION: a self-hosted persistent runner must NOT set
+ * `worker.ephemeral`; on one, untrusted code would run on a machine that
+ * outlives the tick. The review, dependency, and security phases take this,
+ * not `worker.containers`, so they run on an ephemeral runner and stay gated
+ * on a persistent one. Their skip messages still say `worker.containers` is
+ * off, which is the right thing when both are off — the only case they surface.
+ */
+export function isolatedRunner(config: FactoryConfig): boolean {
+  return config.worker.containers === true || config.worker.ephemeral === true;
 }
 
 /**
@@ -968,7 +1039,9 @@ function unreviewedLabels(config: FactoryConfig): string[] {
  * of its own passes, and they are handed back and left to a person instead.
  */
 async function reviewsGoalPasses(config: FactoryConfig): Promise<boolean> {
-  if (reviewSkipReason(config.review.enabled, config.worker.kind, config.worker.containers) !== null) return false;
+  // Isolated means a container of its own, or a runner freshly provisioned
+  // per tick (worker.ephemeral) — a self-hosted persistent runner must not set it.
+  if (reviewSkipReason(config.review.enabled, config.worker.kind, isolatedRunner(config)) !== null) return false;
   const me = await ghLogin().catch(() => null);
   return me === null || !isBot({ author: { login: me } });
 }
@@ -980,7 +1053,9 @@ async function reviewsGoalPasses(config: FactoryConfig): Promise<boolean> {
  * waiting on an answer they asked for.
  */
 export async function reviewInputs(config: FactoryConfig): Promise<{ skip: string | null; open: ReviewPr[]; reopen: ReviewPr[]; merge: ReviewPr[] }> {
-  const gate = reviewSkipReason(config.review.enabled, config.worker.kind, config.worker.containers);
+  // Isolated means a container of its own, or a runner freshly provisioned
+  // per tick (worker.ephemeral) — a self-hosted persistent runner must not set it.
+  const gate = reviewSkipReason(config.review.enabled, config.worker.kind, isolatedRunner(config));
   if (gate) return { skip: gate, open: [], reopen: [], merge: [] };
   const repo = repoSlug(config);
   // Every open PR, since the queue is oldest first; the closed ones only as far
@@ -1010,7 +1085,9 @@ export async function runReviewPhase(ctx: FactoryContext, worker: CodingWorker, 
   const { config } = ctx;
   let picks: { pr: ReviewPr; reopened: boolean }[];
   if (opts.only !== undefined) {
-    const gate = reviewSkipReason(true, config.worker.kind, config.worker.containers);
+    // Isolated means a container of its own, or a runner freshly provisioned
+    // per tick (worker.ephemeral) — a self-hosted persistent runner must not set it.
+    const gate = reviewSkipReason(true, config.worker.kind, isolatedRunner(config));
     if (gate) {
       log(`review: skipped — ${gate}.`);
       return [];
@@ -1505,11 +1582,14 @@ async function mergeVerified(
  * tick, the dry run, and `factory status` agree.
  */
 export async function depsInputs(config: FactoryConfig): Promise<{ skip: string | null; offered: DepsPr[] }> {
-  const gate = depsSkipReason(config.deps.enabled, config.worker.kind, config.worker.containers);
+  // Isolated means a container of its own, or a runner freshly provisioned
+  // per tick (worker.ephemeral) — a self-hosted persistent runner must not set it.
+  const isolated = isolatedRunner(config);
+  const gate = depsSkipReason(config.deps.enabled, config.worker.kind, isolated);
   if (gate) return { skip: gate, offered: [] };
   const repo = repoSlug(config);
   const [open, batches] = await Promise.all([listDependabotPrs(repo), listPrsByLabel(repo, config.labels.depsPr, 'open')]);
-  const skip = depsSkipReason(true, config.worker.kind, config.worker.containers, batches);
+  const skip = depsSkipReason(true, config.worker.kind, isolated, batches);
   if (skip) return { skip, offered: [] };
   const offered = depsQueue(open);
   return { skip: offered.length === 0 ? 'no Dependabot PR is new or changed since the last batch' : null, offered };
@@ -1677,7 +1757,10 @@ async function handDropsToIssues(
  */
 export async function securityInputs(config: FactoryConfig): Promise<{ skip: string | null; offered: OfferedAlert[]; openPrs: string[] }> {
   const { enabled, minSeverity } = config.security;
-  const gate = securitySkipReason(enabled, config.worker.kind, config.worker.containers);
+  // Isolated means a container of its own, or a runner freshly provisioned
+  // per tick (worker.ephemeral) — a self-hosted persistent runner must not set it.
+  const isolated = isolatedRunner(config);
+  const gate = securitySkipReason(enabled, config.worker.kind, isolated);
   if (gate) return { skip: gate, offered: [], openPrs: [] };
   const repo = repoSlug(config);
   const unreadable: string[] = [];
@@ -1696,7 +1779,7 @@ export async function securityInputs(config: FactoryConfig): Promise<{ skip: str
   const open = prs.filter((p) => p.state === 'OPEN');
   const { offered, held } = securityQueue([...dependabot, ...codeScanning, ...advisories], prs, minSeverity);
   return {
-    skip: securitySkipReason(true, config.worker.kind, config.worker.containers, open, { offered: offered.length, held }),
+    skip: securitySkipReason(true, config.worker.kind, isolated, open, { offered: offered.length, held }),
     offered,
     openPrs: open.map((p) => p.url),
   };
@@ -1769,7 +1852,9 @@ async function annotateReports(repo: string, offered: OfferedAlert[], reply: Fix
  * the agent, so it runs even on a pass the fixer sits out.
  */
 export async function closeFixedReports(config: FactoryConfig, opts: { dryRun: boolean }): Promise<string[]> {
-  if (securitySkipReason(config.security.enabled, config.worker.kind, config.worker.containers)) return [];
+  // Isolated means a container of its own, or a runner freshly provisioned
+  // per tick (worker.ephemeral) — a self-hosted persistent runner must not set it.
+  if (securitySkipReason(config.security.enabled, config.worker.kind, isolatedRunner(config))) return [];
   const repo = repoSlug(config);
   const [accepted, prs] = await Promise.all([
     listAcceptedReports(repo).catch((err: Error) => {

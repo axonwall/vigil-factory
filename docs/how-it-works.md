@@ -104,14 +104,14 @@ reconcile with GitHub: record the verdict on every factory PR that has closed, r
    fixes it needs to its branch — deleting any unit or integration tests the PR carries —
    and answers merge; the factory waits for CI on that
    commit, hands a red check back once, and squash-merges it
-→ DEPENDENCY agent, alongside too (deps.enabled; on claude-code, only with worker.containers):
+→ DEPENDENCY agent, alongside too (deps.enabled; on a local worker, only with worker.containers or worker.ephemeral):
    every open Dependabot PR not yet batched at its current head, Actions bumps included,
    is carried onto one
    branch with whatever the repo installs from regenerated, as one PR labelled
    factory:deps. CI runs once, on the versions that ship; the factory merges it on green
    under the review phase's rules and closes the Dependabot PRs it carried. One open at a time
-→ SECURITY agent, alongside too (security.enabled, on by default; on claude-code, only with
-   worker.containers): every
+→ SECURITY agent, alongside too (security.enabled, on by default; on a local worker, only with
+   worker.containers or worker.ephemeral): every
    open Dependabot and code scanning alert at security.minSeverity or above, and every
    privately reported advisory still awaiting an answer, that no factory PR claims is handed to one
    agent, which fixes the most severe group one PR can and opens it, labelled
@@ -1071,10 +1071,106 @@ to. Everything else — prompts, phases, labels, telemetry — is the same eithe
   that died has its containers removed by the next one. Images are tagged by content and
   built once (`telemetry/machine/image-build.log`). In `src/container.ts`.
 
+- **`muse-code`** (default): Muse Code sessions on the machine running the tick,
+  driven over the Muse Session Protocol with `@muse-code/sdk` (pinned 1.4.25).
+  The same workspace model as `claude-code`: the worker clones the target repo at
+  the tick's pinned commit into `telemetry/workspaces/<session>`, puts the agent on a
+  `factory/…` branch, and runs a session there with approval mode `allowAll` — the
+  counterpart of `claude-code`'s `--dangerously-skip-permissions`. The agent pushes and
+  opens the PR with `gh`; a CI fix round runs a follow-up turn on the same session, and a
+  later tick's handback is a fresh session on the PR's own branch (never a fork's). A run
+  gets `worker.localMaxRunMinutes` and at most `worker.localMaxSessions` sessions run at
+  once, as `claude-code` does; a run that pushes code and runs out of budget gets one last
+  15-minute turn to publish what it has. Auth is `META_API_KEY` for the runner.
+  `FACTORY_MUSE_BIN` points at the executable when `muse` is not on PATH. The SDK path is
+  used deliberately: the CLI headless form (`muse exec …`) is documented only in search
+  excerpts, and this environment cannot reach dev.meta.ai to verify its flags against the
+  shipped binary, so nothing is built on it and no claim about its flags is made.
+- **`muse-queue`**: not a runtime — a handoff queue for the personal Muse agent, the
+  assistant talked to in session, which has no programmatic invocation path (no CLI, API,
+  webhook, or dispatch; unofficial reverse-engineered clients are not used). The worker
+  writes the work as `queue/<issue>-<slug>.md` under the deployment root — issue link,
+  phase, the full prompt, verification spec, target branch — commits and pushes it, and
+  polls for the drain marker for `worker.queuePollMinutes` (default 5): either
+  `queue/done/<id>.md` committed by the draining agent (PR URL + test evidence) or a
+  comment on the linked issue containing the PR URL. The drain-side contract: a Muse agent
+  in session lists `queue/*.md` with `status: open`, claims one (commit `status: claimed`),
+  does the work, opens the PR on the target repo, writes the `done/` marker, pushes.
+  Latency equals the drain cadence. Queueing is idempotent per issue: an open item is
+  returned, never duplicated. If the poll window expires with no marker, `awaitResult`
+  throws a plain error — not `RunBudgetExceeded` — saying the item is queued for the
+  human-paced Muse agent and was not drained within this tick, so the groom stands and the
+  issue is queued again on a later tick. `usage()` is undefined (a queue cannot report
+  tokens) and `runsEndWithProcess` is unset (the queued item outlives the tick). Review
+  and handback runs cannot be queued: they work on a PR, not an issue, and a queue item is
+  filed per issue.
+- **`antigravity`**: Antigravity (`agy`) sessions on the machine running the tick, the
+  same workspace model as `claude-code` (clone at the pinned commit, `factory/…` branch,
+  agent pushes and opens the PR with `gh`). Invoked as Paperclip's shipped agy-local
+  adapter invokes it: `agy --output-format stream-json --input-format stream-json
+  --add-dir <cwd>`, prompt on stdin as one JSONL line
+  (`{"event":"user","message":{"content": prompt}}`), resume with `--conversation <id>`;
+  the `result` event carries `status` (success is literally `"SUCCESS"`), `response`,
+  `usage`, `num_turns`, `duration_seconds`, `denied_actions`. Auth for the runner is an
+  API key (`GEMINI_API_KEY || AGY_API_KEY || ANTIGRAVITY_API_KEY`); the OAuth token file
+  under `~/.gemini/` is a browser-login artifact and is not relied on. Two deployment gaps,
+  stated not solved: (1) there is no documented install path for `agy` on a headless runner
+  and no in-repo proof that API-key auth works without a prior interactive login — the
+  verification is, on a clean machine with no prior login,
+  `GEMINI_API_KEY=<key> agy --print hello --output-format stream-json`; until that has been
+  run, headless auth is unverified and the worker does not claim otherwise; (2) agy never
+  returns a branch or a PR URL itself, so the worker passes `--json-schema` requiring the
+  agent's final response to include `branch` and `prUrl` and reads them back out of it — if
+  the agent's final response has no PR URL, the controller finds the PR by branch, and if
+  there is none the run counts as a refuted groom. A run that pushes code and runs out of
+  budget gets one last 15-minute turn, as the other local workers do. `FACTORY_AGY_BIN`
+  points at the executable when `agy` is not on PATH.
+- **`eluvix`**: a stub, never presented as working. The gateway (:3588) is an
+  OpenAI-compatible model router whose MCP tools include none that dispatch work, and the
+  only real dispatch (Eluvix → Multica) is chat-shaped — no run handle, no repo or branch,
+  transcript-as-text, no cancel from any API. So `start()` and `check()` throw naming the
+  missing piece (see the design sketch below). Until that endpoint exists, use `muse-code`,
+  `antigravity`, or `muse-queue`.
+
+  **Ephemeral runners.** The review, dependency, and security phases run untrusted code,
+  so on a local worker they need isolation: a container of their own (`worker.containers`)
+  or a runner that is itself disposable. `worker.ephemeral: true` says the runner is freshly
+  provisioned per tick — a GitHub-hosted Actions runner, thrown away with the tick — which is
+  the same isolation property a Cursor VM has. A self-hosted persistent runner must NOT set
+  it. The environment phase stays cursor-only: it maintains `.cursor/environment.json` for
+  Cursor VMs, and the new workers inherit that skip as-is.
+
 `worker.model` is written once, in Cursor's shape, and translated for Claude Code:
 `params.context: "1m"` becomes the `[1m]` suffix and `params.effort` becomes `--effort`;
-`thinking` is dropped (Claude Code has no flag for it). Cost in the telemetry for `claude-code` runs
+`thinking` is dropped (Claude Code has no flag for it). For `muse-code` the model id is
+selected on the session and `params.effort` becomes the session's reasoning effort; for
+`antigravity` it becomes `--model` and `--effort`, omitted when the id already carries a
+`-low` / `-medium` / `-high` suffix, which agy rejects alongside `--effort`. Cost in the telemetry for `claude-code` runs
 is Claude Code's estimate of what the run would have cost on the API, not a bill.
+
+### Eluvix task dispatch (design sketch)
+
+What the Eluvix gateway needs before the `eluvix` worker can run anything. This is a
+design sketch, not an implementation — the Eluvix side is a separate repo's work.
+
+- `POST /api/v1/tasks` — `{ prompt, repo, branch, base, agent, timeoutMs }` → `{ taskId }`.
+  Creates a dispatchable task: the prompt, the repo to clone, the branch to work on (or to
+  create), the base commit, which agent backs it (Multica, or another runtime the gateway
+  knows), and the timeout.
+- `GET /api/v1/tasks/{id}` — `{ status, branch, prUrl, usage }`. The task's state: queued,
+  running, done, failed, cancelled; the branch the work landed on; the PR URL, once there
+  is one; token usage.
+- `POST /api/v1/tasks/{id}/messages` — append a follow-up instruction to a running task
+  (the `continueRun` handoff).
+- `POST /api/v1/tasks/{id}/cancel` — stop a running task.
+- `GET /api/v1/tasks` — list tasks, so a tick can reconcile what it started.
+- Auth via the existing `elx_` key, the gateway's own credential.
+- Preserve the Multica human-approval gate: `prUrl` is only populated after a human
+  approves the work, so a task that produced a change nobody approved never looks
+  finished to the factory.
+- The dispatch tool needs an exemption from the MCP loop guard: a task that calls back
+  into the gateway's own tools is the work, not a loop, and the guard as it stands would
+  cut it off.
 
 **Falling back.** `FACTORY_WORKER=claude-code npm run factory -- run` overrides
 `worker.kind` for one tick; in Actions, the manual dispatch has a `worker` input that does
