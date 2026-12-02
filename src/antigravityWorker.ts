@@ -226,6 +226,26 @@ export function modelHasEffortSuffix(model: string): boolean {
 }
 
 /**
+ * The machine-readable failure class for a failed agy run, when the run
+ * failed at the machinery level rather than in the work. Narrow on purpose:
+ * a run the agent fumbled (a tool error it could not recover from, a
+ * non-SUCCESS status on its own work, actions auto-denied for want of a
+ * permission prompt) carries none, so the fallback worker does not mistake a
+ * hard task for a dead machine. Only two classes are named here, both
+ * evidenced by the process itself or by the run-level error: a child that
+ * never ran (spawn failed — no binary, no permission to exec), and an
+ * auth-shaped run-level error. Anything else is the work, not the machine.
+ */
+export function agyFailureKind(
+  exit: { code: number | null; signal: NodeJS.Signals | null },
+  failureText: string | null,
+): string | undefined {
+  if (exit.code === null && exit.signal === null) return 'launchError';
+  if (failureText && /authenticat|unauthori[sz]ed|api[ _-]?key|invalid key|not authenticated|login required/i.test(failureText)) return 'authRequired';
+  return undefined;
+}
+
+/**
  * The JSON schema a run expected to open a PR is asked to answer in: agy
  * never returns a branch or a PR URL itself, so the worker asks the agent to
  * put them in its final response, in this shape. Only for runs that open a
@@ -563,6 +583,10 @@ export class AntigravityWorker implements CodingWorker {
     if (failed) {
       this.log(`agy session ${handle.agentId} ended: exit ${outcome.code ?? `signal ${outcome.signal}`}${errorMessage ? ` — ${errorMessage.slice(0, 200)}` : ''}`);
     }
+    // The machine-readable failure class, when the run failed at the
+    // machinery level: what the fallback worker switches on. The run-level
+    // error names it; else the stderr tail, where a spawn failure lands.
+    const failureKind = failed ? agyFailureKind(outcome, errorMessage ?? (tail(stderr) || null)) : undefined;
 
     const found = prFromResponse(response, this.opts.repoUrl);
     if (!failed && session.expectsPr && !found.prUrl && run.noPrResumes < MAX_NO_PR_RESUMES && !(await this.branchHasPr(session.branch!))) {
@@ -604,6 +628,8 @@ export class AntigravityWorker implements CodingWorker {
       prUrl: session.expectsPr || session.prUrl ? found.prUrl : undefined,
       durationMs: parsed.durationSeconds !== null ? Math.round(parsed.durationSeconds * 1000) : Date.now() - run.startedAt,
       ...(run.wrappedUp ? { overBudget: true } : {}),
+      ...(failureKind ? { failureKind } : {}),
+      ...(failed && errorMessage ? { failureMessage: errorMessage.slice(0, 300) } : {}),
     };
   }
 
@@ -628,6 +654,30 @@ export class AntigravityWorker implements CodingWorker {
 
   async done(handle: RunHandle): Promise<void> {
     this.sessions.delete(handle.agentId);
+  }
+
+  /**
+   * Kill every agy child still running and forget every session, whatever
+   * phase opened it. The tick calls this in a `finally` after the phases:
+   * the counterpart of the muse worker's `closeAll` — a session the
+   * controller never `done()`d leaves a child process holding the tick's
+   * event loop open. Bounded: the children get one SIGTERM and at most five
+   * seconds to exit on it; the tick's force-exit (P0-3 watchdog) ends the
+   * process regardless.
+   */
+  async closeAll(): Promise<void> {
+    const runs = [...this.runs.values()];
+    for (const run of runs) {
+      if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill('SIGTERM');
+    }
+    await Promise.race([
+      Promise.all(runs.map((r) => r.exited.then(() => undefined))),
+      sleep(5_000),
+    ]);
+    const n = this.sessions.size;
+    this.runs.clear();
+    this.sessions.clear();
+    if (n > 0) this.log(`closed ${n} agy session(s)`);
   }
 
   opaqueRunNote(handle: RunHandle): string {

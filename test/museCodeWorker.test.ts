@@ -10,10 +10,30 @@ import {
 
 const REPO_URL = 'https://github.com/o/r';
 
+/** Complete completed-turn params, with overrides: the SDK's TurnCompletedParams
+ *  needs a session, a source range, a turn id, and a view cursor. */
+type CompletedParams = Extract<MuseRunResultLike['outcome'], { kind: 'completed' }>['params'];
+type UnqueuedParams = Extract<MuseRunResultLike['outcome'], { kind: 'unqueued' }>['params'];
+
+/** A dummy source range: the provenance token every completed/unqueued turn carries. */
+const SOURCE_RANGE: CompletedParams['sourceRange'] = {
+  first: { id: 'rec-1', sequence: 1 },
+  last: { id: 'rec-1', sequence: 1 },
+  stream: { id: 'run-1', kind: 'run' },
+};
+
+function completedParams(over: Partial<CompletedParams> = {}): CompletedParams {
+  return { sessionId: 'sess-1', sourceRange: SOURCE_RANGE, turnId: 'turn-1', viewCursor: '0', terminal: 'completed', ...over };
+}
+
+function unqueuedParams(over: Partial<UnqueuedParams> = {}): UnqueuedParams {
+  return { commandId: 'cmd-1', sessionId: 'sess-1', sourceRange: SOURCE_RANGE, turnId: 'turn-1', viewCursor: '0', ...over };
+}
+
 /** A canned turn result: completed, with a PR URL and token usage. */
 function finishedResult(text: string): MuseRunResultLike {
   return {
-    outcome: { kind: 'completed', params: { terminal: 'completed', durationMs: 1234 } },
+    outcome: { kind: 'completed', params: completedParams({ durationMs: 1234 }), observedStart: true },
     finalText: text,
     usage: { inputTokens: 10, outputTokens: 20, cacheReadTokens: 5 },
   };
@@ -33,19 +53,48 @@ describe('usageFromMuse', () => {
 describe('turnStatus', () => {
   it('reads the terminal off a completed turn', () => {
     expect(turnStatus(finishedResult('done'))).toEqual({ status: 'FINISHED' });
-    expect(turnStatus({ outcome: { kind: 'completed', params: { terminal: 'failed' } }, finalText: '' })).toEqual({ status: 'ERROR', reason: 'turn ended failed' });
-    expect(turnStatus({ outcome: { kind: 'completed', params: { terminal: 'cancelled' } }, finalText: '' })).toEqual({ status: 'CANCELLED', reason: 'turn cancelled' });
+    expect(turnStatus({ outcome: { kind: 'completed', params: completedParams({ terminal: 'failed' }), observedStart: true }, finalText: '' })).toEqual({ status: 'ERROR', reason: 'turn ended failed' });
+    expect(turnStatus({ outcome: { kind: 'completed', params: completedParams({ terminal: 'cancelled' }), observedStart: true }, finalText: '' })).toEqual({ status: 'CANCELLED', reason: 'turn cancelled' });
+  });
+
+  it('a failed turn with an error surfaces the kind and message', () => {
+    expect(turnStatus({
+      outcome: { kind: 'completed', params: completedParams({ terminal: 'failed', error: { kind: 'authRequired', message: 'API key rejected (401)', retryable: false } }), observedStart: true },
+      finalText: '',
+    })).toEqual({
+      status: 'ERROR',
+      reason: 'turn ended failed (authRequired: API key rejected (401)); not retryable',
+      failureKind: 'authRequired',
+      failureMessage: 'API key rejected (401)',
+    });
+    // No error, but the runtime left a reason: that is the detail.
+    expect(turnStatus({
+      outcome: { kind: 'completed', params: completedParams({ terminal: 'failed', reason: 'host died' }), observedStart: true },
+      finalText: '',
+    })).toEqual({ status: 'ERROR', reason: 'turn ended failed (host died)' });
+  });
+
+  it('a launch failure reads as a turn that never launched', () => {
+    expect(turnStatus({
+      outcome: { kind: 'completed', params: completedParams({ terminal: 'failed', error: { kind: 'launchError', message: 'spawn ENOENT', retryable: false } }), observedStart: false },
+      finalText: '',
+    })).toEqual({
+      status: 'ERROR',
+      reason: 'turn ended failed (launchError: spawn ENOENT); turn never launched; not retryable',
+      failureKind: 'launchError',
+      failureMessage: 'spawn ENOENT',
+    });
   });
 
   it('an unqueued turn was cancelled; a terminal-less one is an error', () => {
-    expect(turnStatus({ outcome: { kind: 'unqueued', params: {} }, finalText: undefined })).toEqual({ status: 'CANCELLED', reason: 'turn was unqueued before it ran' });
+    expect(turnStatus({ outcome: { kind: 'unqueued', params: unqueuedParams() }, finalText: undefined })).toEqual({ status: 'CANCELLED', reason: 'turn was unqueued before it ran' });
     expect(turnStatus({ outcome: { kind: 'terminalUnknown' }, finalText: undefined })).toEqual({ status: 'ERROR', reason: 'turn ended without a terminal (terminalUnknown)' });
   });
 
   it('turnTerminalOf and turnDurationMsOf read the params, or nothing', () => {
-    expect(turnTerminalOf({ kind: 'completed', params: { terminal: 'failed' } })).toBe('failed');
-    expect(turnTerminalOf({ kind: 'unqueued', params: {} })).toBeUndefined();
-    expect(turnDurationMsOf({ kind: 'completed', params: { durationMs: 1234 } })).toBe(1234);
+    expect(turnTerminalOf({ kind: 'completed', params: completedParams({ terminal: 'failed' }), observedStart: true })).toBe('failed');
+    expect(turnTerminalOf({ kind: 'unqueued', params: unqueuedParams() })).toBeUndefined();
+    expect(turnDurationMsOf({ kind: 'completed', params: completedParams({ durationMs: 1234 }), observedStart: true })).toBe(1234);
     expect(turnDurationMsOf({ kind: 'terminalUnknown' })).toBeUndefined();
   });
 });
@@ -141,7 +190,7 @@ describe('MuseCodeWorker with a fake SDK host', () => {
     return { client, runs, closes: () => closes };
   }
 
-  function worker(spawnClient: (bin: string) => Promise<MuseClientLike>, maxRunMinutes = 90) {
+  function worker(spawnClient: (bin: string) => Promise<MuseClientLike>, maxRunMinutes = 90, log?: (msg: string) => void) {
     return new MuseCodeWorker({
       bin: 'muse',
       repoUrl: REPO_URL,
@@ -151,6 +200,7 @@ describe('MuseCodeWorker with a fake SDK host', () => {
       workRoot,
       ghToken: null,
       spawnClient,
+      ...(log ? { log } : {}),
     });
   }
 
@@ -173,6 +223,23 @@ describe('MuseCodeWorker with a fake SDK host', () => {
     expect(await w.usage(handle.agentId)).toEqual({
       inputTokens: 10, outputTokens: 20, cacheWriteTokens: 0, cacheReadTokens: 5, totalTokens: 35,
     });
+  });
+
+  it('a failed turn with an auth error surfaces the kind and message, in the result and the log', async () => {
+    const lines: string[] = [];
+    const host = fakeHost([async () => ({
+      outcome: { kind: 'completed', params: completedParams({ terminal: 'failed', error: { kind: 'authRequired', message: 'API key rejected (401)', retryable: false } }), observedStart: false },
+      finalText: 'I could not start.',
+    })]);
+    const w = worker(async () => host.client, 90, (m) => lines.push(m));
+    const handle = await w.start('Do the thing', { autoCreatePR: false });
+    const result = await w.awaitResult(handle);
+    expect(result.status).toBe('ERROR');
+    expect(result.failureKind).toBe('authRequired');
+    expect(result.failureMessage).toBe('API key rejected (401)');
+    const logged = lines.join('\n');
+    expect(logged).toContain('authRequired: API key rejected (401)');
+    expect(logged).toContain('final text: I could not start.');
   });
 
   it('a run that never ends gets one wrap-up turn, then reports overBudget', async () => {
