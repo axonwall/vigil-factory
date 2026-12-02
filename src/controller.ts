@@ -29,8 +29,8 @@
 // the handoffs and keeps the capacity gate.
 
 import { resolve } from 'node:path';
-import type { CodingWorker, CurrentRun, DepsRecord, EnvRecord, GoalRecord, GroomRecord, ReviewRecord, RunHandle, RunRecord, RunResult, SecurityRecord, SimplifyRecord, Task, TokenUsage } from './types.ts';
-import { agentCredentials, backportLabelOn, agyBin, claudeBin, epicGroomModel, githubTokenForAgents, goalModel, museBin, reviewModel, loadConfig, loadDotEnv, loadPrinciples, loadVerification, projectRoot, repoSlug, requireCursorApiKey, type FactoryConfig } from './config.ts';
+import type { CodingWorker, CurrentRun, DepsRecord, EnvRecord, GoalRecord, GroomRecord, ReviewRecord, RunHandle, RunRecord, RunResult, SecurityRecord, SimplifyRecord, Task, TokenUsage, WorkerKind } from './types.ts';
+import { agentCredentials, backportLabelOn, agyBin, claudeBin, epicGroomModel, githubTokenForAgents, goalModel, museBin, reviewModel, loadConfig, loadDotEnv, loadPrinciples, loadVerification, projectRoot, repoSlug, requireCursorApiKey, workerChain, type FactoryConfig } from './config.ts';
 import { RunBudgetExceeded } from './types.ts';
 import { CursorWorker } from './worker.ts';
 import { ClaudeCodeWorker } from './claudeCodeWorker.ts';
@@ -38,6 +38,7 @@ import { MuseCodeWorker } from './museCodeWorker.ts';
 import { MuseQueueWorker } from './museQueueWorker.ts';
 import { AntigravityWorker } from './antigravityWorker.ts';
 import { EluvixWorker } from './eluvixWorker.ts';
+import { FallbackWorker, type WorkerSwitch } from './fallback.ts';
 import { GitHubIssueSource } from './workSource.ts';
 import { FactoryState, ownPrs } from './state.ts';
 import { Telemetry } from './telemetry.ts';
@@ -56,7 +57,15 @@ export function log(msg: string): void {
   console.log(`[${new Date().toISOString()}] ${msg}`);
 }
 
-interface FactoryContext {
+/** The worker kind that ran a session, for the telemetry record of the phase
+ *  that used it: a groom that ran on muse-code says muse-code even after the
+ *  tick switched to antigravity. A worker that is not a fallback wrapper ran
+ *  it on the configured kind. */
+function workerKindFor(worker: CodingWorker, agentId: string, config: FactoryConfig): WorkerKind {
+  return worker instanceof FallbackWorker ? worker.kindFor(agentId) ?? config.worker.kind : config.worker.kind;
+}
+
+export interface FactoryContext {
   config: FactoryConfig;
   telemetry: Telemetry;
   state: FactoryState;
@@ -75,11 +84,21 @@ export function buildContext(): FactoryContext {
 /**
  * Resolves the base once, here, so every agent a tick launches starts from the
  * same commit and none can be handed a stale clone. Which runtime the agents
- * are is `worker.kind`; nothing downstream of this function knows.
+ * are is `worker.kind`, plus its fallbacks; nothing downstream of this
+ * function knows — it gets one CodingWorker that switches runtimes itself.
+ *
+ * The chain is tried in order until one worker builds and checks: the first
+ * that does is the tick's primary, and the kinds before it are dead for this
+ * tick — a failed `check()` says the machine cannot run them at all. The
+ * kinds after it stay untried, for the fallback worker to build lazily if the
+ * primary fails machine-wide mid-tick. With one kind in the chain the worker
+ * is returned bare, as before. `onSwitch` is called on every mid-tick switch;
+ * the tick records it in telemetry.
  */
-export async function buildWorker(config: FactoryConfig): Promise<CodingWorker> {
+export async function buildWorker(config: FactoryConfig, onSwitch?: (s: WorkerSwitch) => void): Promise<CodingWorker> {
   const { branch, sha } = await defaultBranchHead(repoSlug(config));
-  log(`agents will start from ${branch} @ ${sha.slice(0, 8)} (worker: ${config.worker.kind})`);
+  const chain = workerChain(config);
+  log(`agents will start from ${branch} @ ${sha.slice(0, 8)} (worker chain: ${chain.join(' → ')})`);
   const common = {
     repoUrl: config.repo.url,
     startingRef: sha,
@@ -91,78 +110,108 @@ export async function buildWorker(config: FactoryConfig): Promise<CodingWorker> 
   if (credentials.missing.length > 0) {
     log(`agent credentials not set here, so not handed to agents: ${credentials.missing.join(', ')}`);
   }
-  switch (config.worker.kind) {
-    case 'cursor':
-      // The claude-code worker's agents inherit this process's environment, so
-      // only Cursor's VMs need the values carried across.
-      return new CursorWorker({ ...common, apiKey: requireCursorApiKey(), envVars: credentials.values, pollIntervalSeconds: config.worker.pollIntervalSeconds });
-    case 'claude-code': {
-      const worker = new ClaudeCodeWorker({
-        ...common,
-        maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
-        bin: claudeBin(),
-        workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
-        ghToken: githubTokenForAgents(),
-        pauseAtUsagePercent: config.worker.pauseAtUsagePercent ?? null,
-        maxSessions: config.worker.localMaxSessions ?? 1,
-        containers: config.worker.containers === true,
-      });
-      const version = await worker.check();
-      log(`claude-code worker: ${version}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
-      return worker;
+  // Construct and check one worker of the kind. A check that throws marks the
+  // kind dead for this tick — the caller tries the next kind in the chain —
+  // and the fallback worker uses this same builder lazily, when it switches.
+  const buildOne = async (kind: WorkerKind): Promise<CodingWorker> => {
+    switch (kind) {
+      case 'cursor':
+        // The claude-code worker's agents inherit this process's environment, so
+        // only Cursor's VMs need the values carried across.
+        return new CursorWorker({ ...common, apiKey: requireCursorApiKey(), envVars: credentials.values, pollIntervalSeconds: config.worker.pollIntervalSeconds });
+      case 'claude-code': {
+        const worker = new ClaudeCodeWorker({
+          ...common,
+          maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
+          bin: claudeBin(),
+          workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
+          ghToken: githubTokenForAgents(),
+          pauseAtUsagePercent: config.worker.pauseAtUsagePercent ?? null,
+          maxSessions: config.worker.localMaxSessions ?? 1,
+          containers: config.worker.containers === true,
+        });
+        const version = await worker.check();
+        log(`claude-code worker: ${version}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
+        return worker;
+      }
+      case 'muse-code': {
+        const worker = new MuseCodeWorker({
+          ...common,
+          maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
+          bin: museBin(config),
+          workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
+          ghToken: githubTokenForAgents(),
+          maxSessions: config.worker.localMaxSessions ?? 1,
+        });
+        const checked = await worker.check();
+        log(`muse-code worker: ${checked}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
+        return worker;
+      }
+      case 'muse-queue': {
+        // A queue, not a runtime: nothing here runs the work. The worker writes
+        // it into queue/ under the deployment root for a Muse agent in session
+        // to drain; see museQueueWorker.ts.
+        const worker = new MuseQueueWorker({
+          repoUrl: config.repo.url,
+          startingRef: sha,
+          projectRoot,
+          queuePollMinutes: config.worker.queuePollMinutes ?? 5,
+        });
+        const checked = await worker.check();
+        log(`muse-queue worker: ${checked}; poll window ${config.worker.queuePollMinutes ?? 5} minutes`);
+        return worker;
+      }
+      case 'antigravity': {
+        const worker = new AntigravityWorker({
+          ...common,
+          maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
+          bin: agyBin(config),
+          workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
+          ghToken: githubTokenForAgents(),
+          maxSessions: config.worker.localMaxSessions ?? 1,
+        });
+        const checked = await worker.check();
+        log(`antigravity worker: ${checked}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
+        return worker;
+      }
+      case 'eluvix': {
+        // A stub: the gateway has no task-dispatch endpoint yet, so check()
+        // fails fast naming it rather than letting a tick pretend to run.
+        const worker = new EluvixWorker({
+          baseUrl: config.worker.eluvixBaseUrl ?? 'http://127.0.0.1:3588',
+          repoUrl: config.repo.url,
+          startingRef: sha,
+        });
+        await worker.check();
+        return worker;
+      }
     }
-    case 'muse-code': {
-      const worker = new MuseCodeWorker({
-        ...common,
-        maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
-        bin: museBin(config),
-        workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
-        ghToken: githubTokenForAgents(),
-        maxSessions: config.worker.localMaxSessions ?? 1,
-      });
-      const checked = await worker.check();
-      log(`muse-code worker: ${checked}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
-      return worker;
-    }
-    case 'muse-queue': {
-      // A queue, not a runtime: nothing here runs the work. The worker writes
-      // it into queue/ under the deployment root for a Muse agent in session
-      // to drain; see museQueueWorker.ts.
-      const worker = new MuseQueueWorker({
-        repoUrl: config.repo.url,
-        startingRef: sha,
-        projectRoot,
-        queuePollMinutes: config.worker.queuePollMinutes ?? 5,
-      });
-      const checked = await worker.check();
-      log(`muse-queue worker: ${checked}; poll window ${config.worker.queuePollMinutes ?? 5} minutes`);
-      return worker;
-    }
-    case 'antigravity': {
-      const worker = new AntigravityWorker({
-        ...common,
-        maxRunMinutes: config.worker.localMaxRunMinutes ?? config.worker.maxRunMinutes,
-        bin: agyBin(config),
-        workRoot: resolve(projectRoot, config.telemetryDir, 'workspaces'),
-        ghToken: githubTokenForAgents(),
-        maxSessions: config.worker.localMaxSessions ?? 1,
-      });
-      const checked = await worker.check();
-      log(`antigravity worker: ${checked}; agents ${githubTokenForAgents() ? 'push with GH_TOKEN' : "push with this machine's own git/gh login"}`);
-      return worker;
-    }
-    case 'eluvix': {
-      // A stub: the gateway has no task-dispatch endpoint yet, so check()
-      // fails fast naming it rather than letting a tick pretend to run.
-      const worker = new EluvixWorker({
-        baseUrl: config.worker.eluvixBaseUrl ?? 'http://127.0.0.1:3588',
-        repoUrl: config.repo.url,
-        startingRef: sha,
-      });
-      await worker.check();
-      return worker;
+  };
+  let primary: CodingWorker | null = null;
+  let primaryIndex = 0;
+  for (let i = 0; i < chain.length; i++) {
+    const kind = chain[i]!;
+    try {
+      primary = await buildOne(kind);
+      primaryIndex = i;
+      break;
+    } catch (err) {
+      log(`worker ${kind} unavailable: ${(err as Error).message}`);
     }
   }
+  if (primary === null) {
+    throw new Error(`no worker in the chain could start (${chain.join(', ')})`);
+  }
+  const remaining = chain.slice(primaryIndex);
+  if (remaining.length === 1) return primary;
+  return new FallbackWorker({
+    chain: remaining,
+    primary,
+    startingRef: sha,
+    build: buildOne,
+    log,
+    onSwitch,
+  });
 }
 
 /**
@@ -389,7 +438,7 @@ export function groomPromptFor(ctx: FactoryContext, task: Task, principles: stri
     : trackEpicPrompt(task, principles, ctx.config.worker);
 }
 
-async function groomOne(
+export async function groomOne(
   ctx: FactoryContext,
   worker: CodingWorker,
   task: Task,
@@ -409,98 +458,103 @@ async function groomOne(
     name: `factory-groom: #${task.issueNumber}`.slice(0, 100),
     ...(model ? { model } : {}),
   });
-  const result = await worker.awaitResult(handle);
-  if (result.status !== 'FINISHED') {
-    throw new Error(`groom run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`);
-  }
-  const reply = parseGroomReply(result.resultText);
-  if (!reply) {
-    throw new Error(`groom reply had no VERDICT line:\n${result.resultText.slice(0, 500)}`);
-  }
-
-  // The groomer was asked "is this one PR" and answered "it is a direction".
-  // Nobody has to label epics by hand for direction to get in: the factory
-  // labels it, and grooms it again now — as an epic, with the epic's question —
-  // rather than leaving the author to wait a tick for the verdict that matters.
-  if ((reply.verdict === 'done' && !epic) || (reply.verdict === 'close' && epic)) {
-    throw new Error(`groom of #${task.issueNumber} answered "${reply.verdict}" where that verdict was not offered`);
-  }
-  if (reply.verdict === 'epic') {
-    const epicLabel = ctx.config.labels.epic;
-    if (epic || epicLabel === undefined) {
-      throw new Error(`groom of #${task.issueNumber} answered "epic" where that verdict was not offered`);
+  try {
+    const result = await worker.awaitResult(handle);
+    if (result.status !== 'FINISHED') {
+      throw new Error(`groom run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`);
     }
-    await ctx.source.markEpic(task, reply.reasoning);
-    log(`#${task.issueNumber} is an epic, not a PR: labelled ${epicLabel}; grooming it as a direction`);
-    const promoted: Task = { ...task, labels: [...task.labels, epicLabel] };
-    return groomOne(ctx, worker, promoted, principles, open, releaseBranch);
-  }
-
-  // A child's verdict names the epic record it was judged against; an epic's
-  // names its children. Either way the verdict says what would make it stale.
-  const { refiled, notMoved } = await settleRefile(ctx, task, reply, epic);
-  const outcome = notMoved ? 'needs-work' as const : reply.verdict;
-  const { backport, unbackported } = await settleBackport(ctx, task, reply, !epic && outcome === 'groomed', releaseBranch);
-  await ctx.source.recordGroom(task, { ...reply, verdict: outcome }, { ...stampExtrasFor(task, ctx.config.labels, open), ...(backport ? { backport } : {}), ...(unbackported ? { unbackported } : {}), ...(refiled ? { refiled } : {}), ...(notMoved ? { notMoved } : {}) });
-  log(`groomed #${task.issueNumber}${epic ? ' (epic)' : ''} → ${outcome}${reply.notes ? ' (+notes)' : ''}${backport ? ` (backport to ${backport.branch}; label ${backport.how})` : ''}${unbackported ? ` (no longer a backport${unbackported.failed ? '; label not removed' : ''})` : ''}${refiled ? ` (refiled as ${refiled})` : ''}${reply.blocked !== undefined ? ` (blocked on #${reply.blocked})` : ''}${epic && reply.waiting ? ` (waiting on ${reply.waiting.map((n) => `#${n}`).join(' ')})` : ''}`);
-
-  // A groomed epic's children are the work; the verdict alone builds nothing.
-  // Filed after the verdict is on record so a child always points at an epic
-  // that already carries its decisions.
-  // An epic's groom lets needs-work children go by naming them; a done epic
-  // lets go of all of them. Only its own needs-work children: a groomed child,
-  // or someone else's issue, is not the epic's to close.
-  if (epic && open) {
-    const needsWork = openChildren(task, open).filter((n) => verdict(open.get(n)!, ctx.config.labels) === 'needs-work');
-    const named = new Set(reply.close ?? []);
-    const dropped = reply.verdict === 'done' ? needsWork : needsWork.filter((n) => named.has(n));
-    if (dropped.length > 0) {
-      await ctx.source.dropChildren(task, dropped);
-      log(`epic #${task.issueNumber}: closed needs-work child(ren) ${dropped.map((n) => `#${n}`).join(' ')} as not planned`);
+    const reply = parseGroomReply(result.resultText);
+    if (!reply) {
+      throw new Error(`groom reply had no VERDICT line:\n${result.resultText.slice(0, 500)}`);
     }
-  }
-  if (reply.verdict === 'done') {
-    await ctx.source.closeEpic(task);
-    log(`epic #${task.issueNumber} is done: closed`);
-  }
-  if (outcome === 'close') {
-    await ctx.source.closeTask(task);
-    log(`#${task.issueNumber} has nothing to build: closed as not planned`);
-  }
 
-  let childrenFiled = 0;
-  if (epic && reply.verdict === 'groomed') {
-    if (reply.children.length === 0) {
-      log(`epic #${task.issueNumber} groomed but the groomer wrote no children; nothing to build toward it yet.`);
-    } else {
-      const filed = await ctx.source.fileChildren(task, reply.children);
-      childrenFiled = filed.length;
-      log(`epic #${task.issueNumber}: filed ${filed.length} child issue(s): ${filed.map((c) => `#${c.number}`).join(' ')}`);
+    // The groomer was asked "is this one PR" and answered "it is a direction".
+    // Nobody has to label epics by hand for direction to get in: the factory
+    // labels it, and grooms it again now — as an epic, with the epic's question —
+    // rather than leaving the author to wait a tick for the verdict that matters.
+    if ((reply.verdict === 'done' && !epic) || (reply.verdict === 'close' && epic)) {
+      throw new Error(`groom of #${task.issueNumber} answered "${reply.verdict}" where that verdict was not offered`);
     }
-  }
+    if (reply.verdict === 'epic') {
+      const epicLabel = ctx.config.labels.epic;
+      if (epic || epicLabel === undefined) {
+        throw new Error(`groom of #${task.issueNumber} answered "epic" where that verdict was not offered`);
+      }
+      await ctx.source.markEpic(task, reply.reasoning);
+      log(`#${task.issueNumber} is an epic, not a PR: labelled ${epicLabel}; grooming it as a direction`);
+      const promoted: Task = { ...task, labels: [...task.labels, epicLabel] };
+      return groomOne(ctx, worker, promoted, principles, open, releaseBranch);
+    }
 
-  const record: GroomRecord = {
-    type: 'groom',
-    taskId: task.id,
-    issueNumber: task.issueNumber,
-    issueTitle: task.title,
-    verdict: outcome,
-    // Any prior verdict counts, whether it went stale on an edit or was
-    // revisited via --force. Keying on 'stale' alone under-counts re-grooms.
-    regroom: groomState(task, ctx.config.labels) !== 'ungroomed',
-    hadNotes: reply.notes !== undefined,
-    ...(epic ? { epic: true, childrenFiled, epicReview: settle ? 'settle' as const : 'track' as const } : {}),
-    ...(reply.blocked !== undefined ? { blockedOn: reply.blocked } : {}),
-    worker: ctx.config.worker.kind,
-    model: model ?? ctx.config.worker.model,
-    agentId: handle.agentId,
-    startedAt,
-    finishedAt: new Date().toISOString(),
-    usage: (await worker.usage(handle.agentId)) ?? null,
-    durationMs: Date.now() - Date.parse(startedAt),
-  };
-  ctx.telemetry.append(record);
-  return record;
+    // A child's verdict names the epic record it was judged against; an epic's
+    // names its children. Either way the verdict says what would make it stale.
+    const { refiled, notMoved } = await settleRefile(ctx, task, reply, epic);
+    const outcome = notMoved ? 'needs-work' as const : reply.verdict;
+    const { backport, unbackported } = await settleBackport(ctx, task, reply, !epic && outcome === 'groomed', releaseBranch);
+    await ctx.source.recordGroom(task, { ...reply, verdict: outcome }, { ...stampExtrasFor(task, ctx.config.labels, open), ...(backport ? { backport } : {}), ...(unbackported ? { unbackported } : {}), ...(refiled ? { refiled } : {}), ...(notMoved ? { notMoved } : {}) });
+    log(`groomed #${task.issueNumber}${epic ? ' (epic)' : ''} → ${outcome}${reply.notes ? ' (+notes)' : ''}${backport ? ` (backport to ${backport.branch}; label ${backport.how})` : ''}${unbackported ? ` (no longer a backport${unbackported.failed ? '; label not removed' : ''})` : ''}${refiled ? ` (refiled as ${refiled})` : ''}${reply.blocked !== undefined ? ` (blocked on #${reply.blocked})` : ''}${epic && reply.waiting ? ` (waiting on ${reply.waiting.map((n) => `#${n}`).join(' ')})` : ''}`);
+
+    // A groomed epic's children are the work; the verdict alone builds nothing.
+    // Filed after the verdict is on record so a child always points at an epic
+    // that already carries its decisions.
+    // An epic's groom lets needs-work children go by naming them; a done epic
+    // lets go of all of them. Only its own needs-work children: a groomed child,
+    // or someone else's issue, is not the epic's to close.
+    if (epic && open) {
+      const needsWork = openChildren(task, open).filter((n) => verdict(open.get(n)!, ctx.config.labels) === 'needs-work');
+      const named = new Set(reply.close ?? []);
+      const dropped = reply.verdict === 'done' ? needsWork : needsWork.filter((n) => named.has(n));
+      if (dropped.length > 0) {
+        await ctx.source.dropChildren(task, dropped);
+        log(`epic #${task.issueNumber}: closed needs-work child(ren) ${dropped.map((n) => `#${n}`).join(' ')} as not planned`);
+      }
+    }
+    if (reply.verdict === 'done') {
+      await ctx.source.closeEpic(task);
+      log(`epic #${task.issueNumber} is done: closed`);
+    }
+    if (outcome === 'close') {
+      await ctx.source.closeTask(task);
+      log(`#${task.issueNumber} has nothing to build: closed as not planned`);
+    }
+
+    let childrenFiled = 0;
+    if (epic && reply.verdict === 'groomed') {
+      if (reply.children.length === 0) {
+        log(`epic #${task.issueNumber} groomed but the groomer wrote no children; nothing to build toward it yet.`);
+      } else {
+        const filed = await ctx.source.fileChildren(task, reply.children);
+        childrenFiled = filed.length;
+        log(`epic #${task.issueNumber}: filed ${filed.length} child issue(s): ${filed.map((c) => `#${c.number}`).join(' ')}`);
+      }
+    }
+
+    const record: GroomRecord = {
+      type: 'groom',
+      taskId: task.id,
+      issueNumber: task.issueNumber,
+      issueTitle: task.title,
+      verdict: outcome,
+      // Any prior verdict counts, whether it went stale on an edit or was
+      // revisited via --force. Keying on 'stale' alone under-counts re-grooms.
+      regroom: groomState(task, ctx.config.labels) !== 'ungroomed',
+      hadNotes: reply.notes !== undefined,
+      ...(epic ? { epic: true, childrenFiled, epicReview: settle ? 'settle' as const : 'track' as const } : {}),
+      ...(reply.blocked !== undefined ? { blockedOn: reply.blocked } : {}),
+      worker: workerKindFor(worker, handle.agentId, ctx.config),
+      model: model ?? ctx.config.worker.model,
+      agentId: handle.agentId,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      usage: (await worker.usage(handle.agentId)) ?? null,
+      durationMs: Date.now() - Date.parse(startedAt),
+    };
+    ctx.telemetry.append(record);
+    return record;
+  } finally {
+    // The groom is judged; its machine goes.
+    await worker.done?.(handle);
+  }
 }
 
 /**
@@ -528,17 +582,22 @@ export async function runSelector(
     autoCreatePR: false,
     name: 'factory-select',
   });
-  const result = await worker.awaitResult(handle);
-  if (result.status !== 'FINISHED') {
-    throw new Error(`selector run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`);
+  try {
+    const result = await worker.awaitResult(handle);
+    if (result.status !== 'FINISHED') {
+      throw new Error(`selector run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`);
+    }
+    const usage = (await worker.usage(handle.agentId)) ?? null;
+    return {
+      selection: parseSelection(result.resultText, tasks),
+      agentId: handle.agentId,
+      usage,
+      reply: result.resultText,
+    };
+  } finally {
+    // The pick is made; its machine goes.
+    await worker.done?.(handle);
   }
-  const usage = (await worker.usage(handle.agentId)) ?? null;
-  return {
-    selection: parseSelection(result.resultText, tasks),
-    agentId: handle.agentId,
-    usage,
-    reply: result.resultText,
-  };
 }
 
 /** How many of its own past verdicts the environment agent is shown. */
@@ -609,99 +668,103 @@ export async function runEnvironmentPhase(
     autoCreatePR: true,
     name: 'factory-env',
   });
-
-  const record = async (over: Partial<EnvRecord>): Promise<EnvRecord> => {
-    const full: EnvRecord = {
-      type: 'env',
-      prsExamined: prUrls,
-      outcome: 'no-gap',
-      prUrl: null,
-      worker: config.worker.kind,
-      model: config.worker.model,
-      agentId: handle.agentId,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      usage: (await worker.usage(handle.agentId)) ?? null,
-      durationMs: Date.now() - Date.parse(startedAt),
-      ...over,
+  try {
+    const record = async (over: Partial<EnvRecord>): Promise<EnvRecord> => {
+      const full: EnvRecord = {
+        type: 'env',
+        prsExamined: prUrls,
+        outcome: 'no-gap',
+        prUrl: null,
+        worker: workerKindFor(worker, handle.agentId, config),
+        model: config.worker.model,
+        agentId: handle.agentId,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        usage: (await worker.usage(handle.agentId)) ?? null,
+        durationMs: Date.now() - Date.parse(startedAt),
+        ...over,
+      };
+      ctx.telemetry.append(full);
+      return full;
     };
-    ctx.telemetry.append(full);
-    return full;
-  };
 
-  const result = await worker.awaitResult(handle).catch((err: Error) => err);
-  if (result instanceof Error || result.status !== 'FINISHED') {
-    const reason = result instanceof Error ? result.message : `run ended with status ${result.status}`;
-    log(`environment: pass failed — ${reason}`);
-    // No PRs recorded as examined: a pass that never reached a conclusion must
-    // not consume the reports it was given.
-    return record({ outcome: 'failed', prsExamined: [], failureReason: reason });
-  }
-
-  const opened = await openedPr(config, result);
-
-  if (opened) {
-    await ensureLabel(repoSlug(config), config.labels.environmentPr, '1D76DB', 'Cloud-agent environment, opened by the software factory');
-    await addPrLabels(repoSlug(config), opened, [config.labels.environmentPr]);
-  }
-  // The one rule the factory checks itself: the machine the PR describes boots
-  // an agent carrying the implementers' credentials. One that does not is
-  // closed before a human can merge it and take every run down with it.
-  const bootFailure = opened ? await bootCheck(config, worker, opened) : null;
-  if (opened && bootFailure) {
-    await closePr(repoSlug(config), opened, factoryComment(
-      `🏭 **Factory environment — closed.** Before this reached a human, the factory started an agent on this branch with the credentials every implementer is handed, and it did not boot and finish: ${bootFailure}. Merging it would have left every agent on a machine it cannot start. The branch is left for anyone who wants to find out why.`));
-    log(`environment: closed ${opened} — an agent could not boot on it (${bootFailure}).`);
-  }
-  const envPrUrl = bootFailure ? null : opened;
-
-  // A gap that was the repo's, not the machine's, is filed as an issue. It
-  // carries the blocker label: an implementer hit it, so every implementer
-  // after it will too, and both queues put it ahead of the backlog. The label
-  // orders; the groomer still judges. Filed one at a time so a failure leaves
-  // a legible partial list in the PR comment.
-  const { report, issues } = parseEnvReport(result.resultText);
-  const issuesFiled: string[] = [];
-  if (issues.length > 0) {
-    await ensureLabel(repoSlug(config), config.labels.blocker, 'B60205', 'Blocks the factory agents\' own verification; groomed and implemented ahead of the backlog');
-  }
-  for (const draft of issues) {
-    try {
-      const filed = await createIssue(repoSlug(config), draft.title, filedIssueBody(draft, prUrls), [config.labels.blocker]);
-      issuesFiled.push(filed.url);
-      log(`environment: filed ${filed.url} — ${draft.title}`);
-    } catch (err) {
-      log(`environment: could not file issue "${draft.title}": ${(err as Error).message}`);
+    const result = await worker.awaitResult(handle).catch((err: Error) => err);
+    if (result instanceof Error || result.status !== 'FINISHED') {
+      const reason = result instanceof Error ? result.message : `run ended with status ${result.status}`;
+      log(`environment: pass failed — ${reason}`);
+      // No PRs recorded as examined: a pass that never reached a conclusion must
+      // not consume the reports it was given.
+      return record({ outcome: 'failed', prsExamined: [], failureReason: reason });
     }
-  }
 
-  // Either way the finding belongs on the PRs that produced it — that is where
-  // the human who hit the blocked check is looking.
-  const alongside = prUrls.length > 1 ? ` (alongside ${prUrls.length - 1} other recent factory PR${prUrls.length > 2 ? 's' : ''})` : '';
-  const filedNote = issuesFiled.length > 0
-    ? `\n\nIt also read a defect in the repo itself, not the machine, and filed it ahead of the backlog as \`${config.labels.blocker}\`: ${issuesFiled.join(', ')}.`
-    : '';
-  // The comment is also the "read" mark the next pass looks for.
-  const note = envPrUrl
-    ? `🏭 ${ENV_AGENT_MARK} Reading this PR${alongside} it found a gap in the cloud-agent environment and opened ${envPrUrl} to close it.${filedNote}`
-    : opened
-      ? `🏭 ${ENV_AGENT_MARK} Reading this PR${alongside} it found a gap in the cloud-agent environment and opened ${opened} to close it, but an agent could not boot on that environment, so the factory closed it.${filedNote} Its report:\n\n${report || '_(no report)_'}`
-      : `🏭 ${ENV_AGENT_MARK} It read this PR${alongside} looking for a check that could not run in the cloud-agent environment, and opened none.${filedNote} Its report:\n\n${report || '_(no report)_'}`;
-  for (const prUrl of prUrls) {
-    await commentOnPr(repoSlug(config), prUrl, factoryComment(note)).catch((err: Error) => {
-      log(`environment: could not comment on ${prUrl}: ${err.message}`);
+    const opened = await openedPr(config, result);
+
+    if (opened) {
+      await ensureLabel(repoSlug(config), config.labels.environmentPr, '1D76DB', 'Cloud-agent environment, opened by the software factory');
+      await addPrLabels(repoSlug(config), opened, [config.labels.environmentPr]);
+    }
+    // The one rule the factory checks itself: the machine the PR describes boots
+    // an agent carrying the implementers' credentials. One that does not is
+    // closed before a human can merge it and take every run down with it.
+    const bootFailure = opened ? await bootCheck(config, worker, opened) : null;
+    if (opened && bootFailure) {
+      await closePr(repoSlug(config), opened, factoryComment(
+        `🏭 **Factory environment — closed.** Before this reached a human, the factory started an agent on this branch with the credentials every implementer is handed, and it did not boot and finish: ${bootFailure}. Merging it would have left every agent on a machine it cannot start. The branch is left for anyone who wants to find out why.`));
+      log(`environment: closed ${opened} — an agent could not boot on it (${bootFailure}).`);
+    }
+    const envPrUrl = bootFailure ? null : opened;
+
+    // A gap that was the repo's, not the machine's, is filed as an issue. It
+    // carries the blocker label: an implementer hit it, so every implementer
+    // after it will too, and both queues put it ahead of the backlog. The label
+    // orders; the groomer still judges. Filed one at a time so a failure leaves
+    // a legible partial list in the PR comment.
+    const { report, issues } = parseEnvReport(result.resultText);
+    const issuesFiled: string[] = [];
+    if (issues.length > 0) {
+      await ensureLabel(repoSlug(config), config.labels.blocker, 'B60205', 'Blocks the factory agents\' own verification; groomed and implemented ahead of the backlog');
+    }
+    for (const draft of issues) {
+      try {
+        const filed = await createIssue(repoSlug(config), draft.title, filedIssueBody(draft, prUrls), [config.labels.blocker]);
+        issuesFiled.push(filed.url);
+        log(`environment: filed ${filed.url} — ${draft.title}`);
+      } catch (err) {
+        log(`environment: could not file issue "${draft.title}": ${(err as Error).message}`);
+      }
+    }
+
+    // Either way the finding belongs on the PRs that produced it — that is where
+    // the human who hit the blocked check is looking.
+    const alongside = prUrls.length > 1 ? ` (alongside ${prUrls.length - 1} other recent factory PR${prUrls.length > 2 ? 's' : ''})` : '';
+    const filedNote = issuesFiled.length > 0
+      ? `\n\nIt also read a defect in the repo itself, not the machine, and filed it ahead of the backlog as \`${config.labels.blocker}\`: ${issuesFiled.join(', ')}.`
+      : '';
+    // The comment is also the "read" mark the next pass looks for.
+    const note = envPrUrl
+      ? `🏭 ${ENV_AGENT_MARK} Reading this PR${alongside} it found a gap in the cloud-agent environment and opened ${envPrUrl} to close it.${filedNote}`
+      : opened
+        ? `🏭 ${ENV_AGENT_MARK} Reading this PR${alongside} it found a gap in the cloud-agent environment and opened ${opened} to close it, but an agent could not boot on that environment, so the factory closed it.${filedNote} Its report:\n\n${report || '_(no report)_'}`
+        : `🏭 ${ENV_AGENT_MARK} It read this PR${alongside} looking for a check that could not run in the cloud-agent environment, and opened none.${filedNote} Its report:\n\n${report || '_(no report)_'}`;
+    for (const prUrl of prUrls) {
+      await commentOnPr(repoSlug(config), prUrl, factoryComment(note)).catch((err: Error) => {
+        log(`environment: could not comment on ${prUrl}: ${err.message}`);
+      });
+    }
+
+    if (!bootFailure) log(envPrUrl
+      ? `environment: opened ${envPrUrl}; it awaits a human and does not spend an implementer slot.`
+      : `environment: no gap the environment could close${issuesFiled.length ? `; ${issuesFiled.length} repo defect(s) filed as issues` : ''}.`);
+    return record({
+      outcome: envPrUrl ? 'pr-opened' : opened ? 'unbootable' : 'no-gap',
+      prUrl: opened,
+      ...(bootFailure ? { bootFailure } : {}),
+      ...(issuesFiled.length ? { issuesFiled } : {}),
     });
+  } finally {
+    // The pass is judged; its machine goes.
+    await worker.done?.(handle);
   }
-
-  if (!bootFailure) log(envPrUrl
-    ? `environment: opened ${envPrUrl}; it awaits a human and does not spend an implementer slot.`
-    : `environment: no gap the environment could close${issuesFiled.length ? `; ${issuesFiled.length} repo defect(s) filed as issues` : ''}.`);
-  return record({
-    outcome: envPrUrl ? 'pr-opened' : opened ? 'unbootable' : 'no-gap',
-    prUrl: opened,
-    ...(bootFailure ? { bootFailure } : {}),
-    ...(issuesFiled.length ? { issuesFiled } : {}),
-  });
 }
 
 /**
@@ -718,14 +781,19 @@ async function bootCheck(config: FactoryConfig, worker: CodingWorker, prUrl: str
     log(`environment: boot check could not launch (${handle.message}); not holding ${prUrl} to it`);
     return null;
   }
-  const result = await worker.awaitResult(handle).catch((err: Error) => err);
-  if (result instanceof Error) return result.message;
-  if (result.status !== 'FINISHED') {
-    const took = result.durationMs !== undefined ? ` after ${Math.round(result.durationMs / 1000)}s` : '';
-    return `the agent ended ${result.status}${took}${result.resultText ? `: ${result.resultText.slice(0, 300)}` : ` (${worker.opaqueRunNote(handle)})`}`;
+  try {
+    const result = await worker.awaitResult(handle).catch((err: Error) => err);
+    if (result instanceof Error) return result.message;
+    if (result.status !== 'FINISHED') {
+      const took = result.durationMs !== undefined ? ` after ${Math.round(result.durationMs / 1000)}s` : '';
+      return `the agent ended ${result.status}${took}${result.resultText ? `: ${result.resultText.slice(0, 300)}` : ` (${worker.opaqueRunNote(handle)})`}`;
+    }
+    log(`environment: boot check passed on ${headRefName}`);
+    return null;
+  } finally {
+    // The check ran; its machine goes.
+    await worker.done?.(handle);
   }
-  log(`environment: boot check passed on ${headRefName}`);
-  return null;
 }
 
 /** Why the simplification pass is not running against `baseSha`, or null if it should. */
@@ -772,51 +840,55 @@ export async function runSimplifyPhase(ctx: FactoryContext, worker: CodingWorker
   log(`simplify: looking for one simplification PR at ${baseSha?.slice(0, 8) ?? 'the default branch'}`);
   const startedAt = new Date().toISOString();
   const handle = await worker.start(await simplifyPromptFor(ctx), { autoCreatePR: true, name: 'factory-simplify' });
-
-  const record = async (over: Partial<SimplifyRecord>): Promise<SimplifyRecord> => {
-    const full: SimplifyRecord = {
-      type: 'simplify',
-      baseSha,
-      outcome: 'no-change',
-      prUrl: null,
-      worker: config.worker.kind,
-      model: config.worker.model,
-      agentId: handle.agentId,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      usage: (await worker.usage(handle.agentId)) ?? null,
-      durationMs: Date.now() - Date.parse(startedAt),
-      ...over,
+  try {
+    const record = async (over: Partial<SimplifyRecord>): Promise<SimplifyRecord> => {
+      const full: SimplifyRecord = {
+        type: 'simplify',
+        baseSha,
+        outcome: 'no-change',
+        prUrl: null,
+        worker: workerKindFor(worker, handle.agentId, config),
+        model: config.worker.model,
+        agentId: handle.agentId,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        usage: (await worker.usage(handle.agentId)) ?? null,
+        durationMs: Date.now() - Date.parse(startedAt),
+        ...over,
+      };
+      ctx.telemetry.append(full);
+      return full;
     };
-    ctx.telemetry.append(full);
-    return full;
-  };
 
-  const result = await worker.awaitResult(handle).catch((err: Error) => err);
-  if (result instanceof Error || result.status !== 'FINISHED') {
-    const reason = result instanceof Error ? result.message : `run ended with status ${result.status}`;
-    log(`simplify: pass failed — ${reason}`);
-    return record({ outcome: 'failed', failureReason: reason });
+    const result = await worker.awaitResult(handle).catch((err: Error) => err);
+    if (result instanceof Error || result.status !== 'FINISHED') {
+      const reason = result instanceof Error ? result.message : `run ended with status ${result.status}`;
+      log(`simplify: pass failed — ${reason}`);
+      return record({ outcome: 'failed', failureReason: reason });
+    }
+
+    const prUrl = await openedPr(config, result);
+    if (!prUrl) {
+      log(`simplify: nothing proposed. Agent's report:\n${result.resultText.trim() || '_(no report)_'}`);
+      return record({ outcome: 'no-change' });
+    }
+
+    const { additions, deletions } = await viewPr(repo, prUrl);
+    if (!shrinks({ additions, deletions })) {
+      await closePr(repo, prUrl, factoryComment(
+        `🏭 **Factory simplification — closed.** A simplification PR has to remove more lines than it adds; this one adds ${additions} and removes ${deletions}. The branch is left for anyone who wants it. The next pass starts over once the code changes.`));
+      log(`simplify: closed ${prUrl} — it added ${additions} and removed ${deletions} lines.`);
+      return record({ outcome: 'grew', prUrl, additions, deletions });
+    }
+
+    await ensureLabel(repo, config.labels.simplifyPr, 'FBCA04', 'Simplification opened by the software factory; removes more than it adds');
+    await addPrLabels(repo, prUrl, [config.labels.simplifyPr]);
+    log(`simplify: opened ${prUrl} (−${deletions} +${additions}); it awaits a human and does not spend an implementer slot.`);
+    return record({ outcome: 'pr-opened', prUrl, additions, deletions });
+  } finally {
+    // The pass is judged; its machine goes.
+    await worker.done?.(handle);
   }
-
-  const prUrl = await openedPr(config, result);
-  if (!prUrl) {
-    log(`simplify: nothing proposed. Agent's report:\n${result.resultText.trim() || '_(no report)_'}`);
-    return record({ outcome: 'no-change' });
-  }
-
-  const { additions, deletions } = await viewPr(repo, prUrl);
-  if (!shrinks({ additions, deletions })) {
-    await closePr(repo, prUrl, factoryComment(
-      `🏭 **Factory simplification — closed.** A simplification PR has to remove more lines than it adds; this one adds ${additions} and removes ${deletions}. The branch is left for anyone who wants it. The next pass starts over once the code changes.`));
-    log(`simplify: closed ${prUrl} — it added ${additions} and removed ${deletions} lines.`);
-    return record({ outcome: 'grew', prUrl, additions, deletions });
-  }
-
-  await ensureLabel(repo, config.labels.simplifyPr, 'FBCA04', 'Simplification opened by the software factory; removes more than it adds');
-  await addPrLabels(repo, prUrl, [config.labels.simplifyPr]);
-  log(`simplify: opened ${prUrl} (−${deletions} +${additions}); it awaits a human and does not spend an implementer slot.`);
-  return record({ outcome: 'pr-opened', prUrl, additions, deletions });
 }
 
 /** How far back a goal's PRs are read: every pass it has had, for any goal a deployment will run. */
@@ -920,7 +992,7 @@ async function passPr(config: FactoryConfig, result: RunResult, goal: number): P
   return pr;
 }
 
-async function goalPass(ctx: FactoryContext, worker: CodingWorker, goal: Task, prs: PrData[], principles: string): Promise<GoalRecord> {
+export async function goalPass(ctx: FactoryContext, worker: CodingWorker, goal: Task, prs: PrData[], principles: string): Promise<GoalRecord> {
   const { config } = ctx;
   const repo = repoSlug(config);
   const n = goal.issueNumber;
@@ -933,84 +1005,88 @@ async function goalPass(ctx: FactoryContext, worker: CodingWorker, goal: Task, p
     name: goalAgentName(n),
     ...(model ? { model } : {}),
   });
-
-  const record = async (over: Partial<GoalRecord> & { outcome: GoalRecord['outcome'] }): Promise<GoalRecord> => {
-    const full: GoalRecord = {
-      type: 'goal',
-      issueNumber: n,
-      issueTitle: goal.title,
-      prUrl: null,
-      worker: config.worker.kind,
-      model: model ?? config.worker.model,
-      agentId: handle.agentId,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      usage: (await worker.usage(handle.agentId)) ?? null,
-      durationMs: Date.now() - Date.parse(startedAt),
-      ...over,
-    };
-    ctx.telemetry.append(full);
-    return full;
-  };
-  // What the pass concluded goes on the goal, stamped: it is what the next
-  // tick reads to decide whether another pass is due, and what the next pass
-  // reads to know where this one stopped.
-  const conclude = (outcome: GoalOutcome, what: string, report = '', pr?: number) =>
-    commentOnIssue(repo, n, factoryComment(goalComment(goal, outcome, what, report, pr)));
-
-  const result = await worker.awaitResult(handle).catch((err: Error) => err);
-  if (result instanceof Error || result.status !== 'FINISHED') {
-    const reason = result instanceof Error ? result.message : `run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`;
-    log(`goals: pass at #${n} failed — ${reason}`);
-    // A blown budget is evidence about the size of the step, not the machine,
-    // and the next pass should know. Any other failure says nothing about the
-    // goal: no stamp, and the next tick tries again.
-    if (!(result instanceof RunBudgetExceeded)) return record({ outcome: 'failed', failureReason: reason });
-    await conclude('overran', overran(result.maxRunMinutes));
-    return record({ outcome: 'overran', failureReason: reason });
-  }
-
-  const reply = parseGoalReply(result.resultText);
-  const pr = await passPr(config, result, n);
-  if (!pr) {
-    // The local worker gives a run that hits its budget one last turn to
-    // publish, so there the overrun arrives as a finished run with no PR.
-    if (result.overBudget) {
-      await conclude('overran', overran(config.worker.maxRunMinutes), reply.report);
-      log(`goals: pass at #${n} ran out of its budget with no PR.`);
-      return record({ outcome: 'overran' });
-    }
-    if (reply.status === 'reached') {
-      await conclude('reached', 'The pass found the goal true in the code as it stands, so the factory is closing it. To take it up again, reopen it with a reply saying what is missing.', reply.report);
-      await closeIssue(repo, n, 'completed');
-      log(`goals: #${n} reached; closed.`);
-      return record({ outcome: 'reached' });
-    }
-    // No PR and no claim that the goal is reached: whatever the agent called
-    // it, nothing was built, and running again unasked would find the same.
-    await conclude('blocked', 'The pass opened no PR. The next one runs when someone replies here.', reply.report || '_(the agent gave no report)_');
-    log(`goals: #${n} blocked; it waits for a reply.`);
-    return record({ outcome: 'blocked' });
-  }
-
-  // Labelled before the CI wait, as every phase's PR is: a crash mid-wait
-  // would otherwise leave it looking like nobody's. Where reviews run it is
-  // also claimed as a review's PR is until its checks settle, so another
-  // runner's review does not start while this agent is still pushing fixes.
-  const { url: prUrl, number, additions, deletions } = pr;
-  const reviewed = await reviewsGoalPasses(config);
-  await addPrLabels(repo, prUrl, [config.labels.goal]);
-  if (reviewed) await addPrLabels(repo, prUrl, [config.labels.reviewing]).catch((err: Error) => log(`goals: could not hold ${prUrl} from review while its checks run — ${err.message}`));
   try {
-    const next = reviewed
-      ? 'The review phase judges it like any PR; the next pass runs once it is merged or closed.'
-      : 'It awaits a person; the next pass runs once it is merged or closed.';
-    await conclude('pr-opened', `${prUrl} (+${additions} −${deletions}). ${next}`, reply.report, number);
-    const ci = await greenChecks(config, worker, handle, prUrl);
-    log(`goals: pass at #${n} opened ${prUrl} (+${additions} −${deletions}, checks ${ci.checks}).`);
-    return await record({ outcome: 'pr-opened', prUrl, additions, deletions, ...ci });
+    const record = async (over: Partial<GoalRecord> & { outcome: GoalRecord['outcome'] }): Promise<GoalRecord> => {
+      const full: GoalRecord = {
+        type: 'goal',
+        issueNumber: n,
+        issueTitle: goal.title,
+        prUrl: null,
+        worker: workerKindFor(worker, handle.agentId, config),
+        model: model ?? config.worker.model,
+        agentId: handle.agentId,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        usage: (await worker.usage(handle.agentId)) ?? null,
+        durationMs: Date.now() - Date.parse(startedAt),
+        ...over,
+      };
+      ctx.telemetry.append(full);
+      return full;
+    };
+    // What the pass concluded goes on the goal, stamped: it is what the next
+    // tick reads to decide whether another pass is due, and what the next pass
+    // reads to know where this one stopped.
+    const conclude = (outcome: GoalOutcome, what: string, report = '', pr?: number) =>
+      commentOnIssue(repo, n, factoryComment(goalComment(goal, outcome, what, report, pr)));
+
+    const result = await worker.awaitResult(handle).catch((err: Error) => err);
+    if (result instanceof Error || result.status !== 'FINISHED') {
+      const reason = result instanceof Error ? result.message : `run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`;
+      log(`goals: pass at #${n} failed — ${reason}`);
+      // A blown budget is evidence about the size of the step, not the machine,
+      // and the next pass should know. Any other failure says nothing about the
+      // goal: no stamp, and the next tick tries again.
+      if (!(result instanceof RunBudgetExceeded)) return record({ outcome: 'failed', failureReason: reason });
+      await conclude('overran', overran(result.maxRunMinutes));
+      return record({ outcome: 'overran', failureReason: reason });
+    }
+
+    const reply = parseGoalReply(result.resultText);
+    const pr = await passPr(config, result, n);
+    if (!pr) {
+      // The local worker gives a run that hits its budget one last turn to
+      // publish, so there the overrun arrives as a finished run with no PR.
+      if (result.overBudget) {
+        await conclude('overran', overran(config.worker.maxRunMinutes), reply.report);
+        log(`goals: pass at #${n} ran out of its budget with no PR.`);
+        return record({ outcome: 'overran' });
+      }
+      if (reply.status === 'reached') {
+        await conclude('reached', 'The pass found the goal true in the code as it stands, so the factory is closing it. To take it up again, reopen it with a reply saying what is missing.', reply.report);
+        await closeIssue(repo, n, 'completed');
+        log(`goals: #${n} reached; closed.`);
+        return record({ outcome: 'reached' });
+      }
+      // No PR and no claim that the goal is reached: whatever the agent called
+      // it, nothing was built, and running again unasked would find the same.
+      await conclude('blocked', 'The pass opened no PR. The next one runs when someone replies here.', reply.report || '_(the agent gave no report)_');
+      log(`goals: #${n} blocked; it waits for a reply.`);
+      return record({ outcome: 'blocked' });
+    }
+
+    // Labelled before the CI wait, as every phase's PR is: a crash mid-wait
+    // would otherwise leave it looking like nobody's. Where reviews run it is
+    // also claimed as a review's PR is until its checks settle, so another
+    // runner's review does not start while this agent is still pushing fixes.
+    const { url: prUrl, number, additions, deletions } = pr;
+    const reviewed = await reviewsGoalPasses(config);
+    await addPrLabels(repo, prUrl, [config.labels.goal]);
+    if (reviewed) await addPrLabels(repo, prUrl, [config.labels.reviewing]).catch((err: Error) => log(`goals: could not hold ${prUrl} from review while its checks run — ${err.message}`));
+    try {
+      const next = reviewed
+        ? 'The review phase judges it like any PR; the next pass runs once it is merged or closed.'
+        : 'It awaits a person; the next pass runs once it is merged or closed.';
+      await conclude('pr-opened', `${prUrl} (+${additions} −${deletions}). ${next}`, reply.report, number);
+      const ci = await greenChecks(config, worker, handle, prUrl);
+      log(`goals: pass at #${n} opened ${prUrl} (+${additions} −${deletions}, checks ${ci.checks}).`);
+      return await record({ outcome: 'pr-opened', prUrl, additions, deletions, ...ci });
+    } finally {
+      if (reviewed) await removeIssueLabels(repo, number, [config.labels.reviewing]).catch(() => {});
+    }
   } finally {
-    if (reviewed) await removeIssueLabels(repo, number, [config.labels.reviewing]).catch(() => {});
+    // The pass is judged; its machine goes.
+    await worker.done?.(handle);
   }
 }
 
@@ -1301,7 +1377,7 @@ async function reviewOne(ctx: FactoryContext, worker: CodingWorker, pr: ReviewPr
         prNumber: pr.number,
         author: pr.author.login,
         ...(reopened ? { reopened } : {}),
-        worker: config.worker.kind,
+        worker: workerKindFor(worker, handle.agentId, config),
         model: model ?? config.worker.model,
         agentId: handle.agentId,
         startedAt,
@@ -1624,7 +1700,7 @@ export async function runDepsPhase(ctx: FactoryContext, worker: CodingWorker): P
         offered: offered.map((p) => p.url),
         carried: [],
         prUrl: null,
-        worker: config.worker.kind,
+        worker: workerKindFor(worker, handle.agentId, config),
         model: config.worker.model,
         agentId: handle.agentId,
         startedAt,
@@ -1915,7 +1991,7 @@ export async function runSecurityPhase(ctx: FactoryContext, worker: CodingWorker
         fixed: [],
         dismissed: [],
         prUrl: null,
-        worker: config.worker.kind,
+        worker: workerKindFor(worker, handle.agentId, config),
         model: config.worker.model,
         agentId: handle.agentId,
         startedAt,
@@ -2003,61 +2079,80 @@ export async function tick(opts: { dryRun: boolean }): Promise<void> {
     return;
   }
 
-  const worker = await buildWorker(config);
-  const handbacks = await handBackStuckPrs(ctx, worker);
+  const worker = await buildWorker(config, (sw) => ctx.telemetry.append({ type: 'worker-switch', ...sw }));
+  // A heartbeat, so a silent stall is visible in the log instead of a 5h47m
+  // gap: every five minutes while the tick is waiting on a phase. Unref'd, so
+  // it can never hold the process open by itself.
+  const heartbeat = setInterval(() => {
+    const kind = worker instanceof FallbackWorker ? worker.currentKind ?? 'none (chain exhausted)' : config.worker.kind;
+    log(`factory tick heartbeat: still running (worker: ${kind})`);
+  }, 5 * 60 * 1000);
+  heartbeat.unref();
+  try {
+    const handbacks = await handBackStuckPrs(ctx, worker);
 
-  // 2. Grooming: vet part of the backlog. Deliberately ahead of the
-  //    capacity gate — it produces no code, so it cannot collide.
-  if (candidates.length > 0) {
-    await runGroomPhase(ctx, worker, admissible(ctx, candidates, 'groom'), { open: await openSet(ctx, candidates) });
+    // 2. Grooming: vet part of the backlog. Deliberately ahead of the
+    //    capacity gate — it produces no code, so it cannot collide.
+    if (candidates.length > 0) {
+      await runGroomPhase(ctx, worker, admissible(ctx, candidates, 'groom'), { open: await openSet(ctx, candidates) });
+    }
+
+    // 3. Simplification alongside implementation: take back some of the
+    //    complexity the implementers added. Ahead of the capacity gate, its own
+    //    one-deep PR queue, and deliberately independent of the backlog: an
+    //    accreting codebase is a problem whether or not there is anything to
+    //    build today, and the tick that notices is the idle one. Concurrent with
+    //    the implementers because it touches no issue and takes no slot.
+    //    Reviews of PRs from outside the factory run alongside too: they take
+    //    no slot and touch no issue, and their PRs are not the factory's. So
+    //    does the dependency batch, for the same reasons, and the security
+    //    fix, whose PR is its own queue as theirs are. And a pass at each goal
+    //    that is due: a goal is no groomed issue, so it takes no slot either,
+    //    and its one open PR is its queue.
+    const [, openedThisTick] = await Promise.all([
+      runSimplifyPhase(ctx, worker).catch((err: Error) => {
+        log(`simplify phase error: ${err.message}`);
+        return null;
+      }),
+      runImplementation(ctx, worker, candidates),
+      runReviewPhase(ctx, worker).catch((err: Error) => {
+        log(`review phase error: ${err.message}`);
+        return [];
+      }),
+      runDepsPhase(ctx, worker).catch((err: Error) => {
+        log(`deps phase error: ${err.message}`);
+        return null;
+      }),
+      runSecurityPhase(ctx, worker).catch((err: Error) => {
+        log(`security phase error: ${err.message}`);
+        return null;
+      }),
+      runGoalPhase(ctx, worker, candidates).catch((err: Error) => {
+        log(`goal phase error: ${err.message}`);
+        return [];
+      }),
+    ]);
+
+    // 4. Environment, last: fix the machine the implementers run on from what
+    //    they said about it. It reads the factory's PRs, and the ones opened this
+    //    tick are the freshest evidence — a pass before the implementers would
+    //    read yesterday's and hand today's to tomorrow. Still independent of the
+    //    backlog: it runs on an idle tick too, on whatever it has not yet read.
+    await runEnvironmentPhase(ctx, worker, openedThisTick).catch((err: Error) => {
+      log(`environment phase error: ${err.message}`);
+      return null;
+    });
+    await Promise.all(handbacks);
+  } finally {
+    clearInterval(heartbeat);
+    // Belt-and-braces: close every session the tick opened, on every
+    // path. A phase that never called done() leaves a local worker's
+    // host or child process open, and an open process keeps the tick's
+    // event loop alive, so the tick can never exit (Dec 1 2026: nine
+    // sessions launched, two closed, seven hosts orphaned, the tick
+    // silent for 5h47m until the job timeout killed it).
+    await worker.closeAll?.().catch((err: Error) => log(`could not close worker sessions: ${err.message}`));
   }
-
-  // 3. Simplification alongside implementation: take back some of the
-  //    complexity the implementers added. Ahead of the capacity gate, its own
-  //    one-deep PR queue, and deliberately independent of the backlog: an
-  //    accreting codebase is a problem whether or not there is anything to
-  //    build today, and the tick that notices is the idle one. Concurrent with
-  //    the implementers because it touches no issue and takes no slot.
-  //    Reviews of PRs from outside the factory run alongside too: they take
-  //    no slot and touch no issue, and their PRs are not the factory's. So
-  //    does the dependency batch, for the same reasons, and the security
-  //    fix, whose PR is its own queue as theirs are. And a pass at each goal
-  //    that is due: a goal is no groomed issue, so it takes no slot either,
-  //    and its one open PR is its queue.
-  const [, openedThisTick] = await Promise.all([
-    runSimplifyPhase(ctx, worker).catch((err: Error) => {
-      log(`simplify phase error: ${err.message}`);
-      return null;
-    }),
-    runImplementation(ctx, worker, candidates),
-    runReviewPhase(ctx, worker).catch((err: Error) => {
-      log(`review phase error: ${err.message}`);
-      return [];
-    }),
-    runDepsPhase(ctx, worker).catch((err: Error) => {
-      log(`deps phase error: ${err.message}`);
-      return null;
-    }),
-    runSecurityPhase(ctx, worker).catch((err: Error) => {
-      log(`security phase error: ${err.message}`);
-      return null;
-    }),
-    runGoalPhase(ctx, worker, candidates).catch((err: Error) => {
-      log(`goal phase error: ${err.message}`);
-      return [];
-    }),
-  ]);
-
-  // 4. Environment, last: fix the machine the implementers run on from what
-  //    they said about it. It reads the factory's PRs, and the ones opened this
-  //    tick are the freshest evidence — a pass before the implementers would
-  //    read yesterday's and hand today's to tomorrow. Still independent of the
-  //    backlog: it runs on an idle tick too, on whatever it has not yet read.
-  await runEnvironmentPhase(ctx, worker, openedThisTick).catch((err: Error) => {
-    log(`environment phase error: ${err.message}`);
-    return null;
-  });
-  await Promise.all(handbacks);
 }
 
 /**
@@ -2329,7 +2424,7 @@ async function dryRun(ctx: FactoryContext, allCandidates: Task[]): Promise<void>
   console.log(`\n${await simplifyPromptFor(ctx)}\n`);
 }
 
-async function runPipeline(
+export async function runPipeline(
   ctx: FactoryContext,
   worker: CodingWorker,
   task: Task,
@@ -2343,71 +2438,76 @@ async function runPipeline(
     autoCreatePR: true,
     name: `factory: #${task.issueNumber} ${task.title}`.slice(0, 100),
   });
-  const current: CurrentRun = {
-    taskId: task.id,
-    issueNumber: task.issueNumber,
-    agentId: handle.agentId,
-    runId: handle.runId,
-    startedAt,
-    prUrl: null,
-    ...(worker.runsEndWithProcess ? { pid: process.pid } : {}),
-  };
-  state.writeRun(current);
-
-  const result = await worker.awaitResult(handle);
-  if (result.status !== 'FINISHED') {
-    throw new Error(`run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`);
-  }
-
-  const prUrl = await openedPr(config, result);
-  // Labelled before the CI wait, not after: an unlabelled PR is one the review
-  // phase would take for someone else's, and a crash mid-wait would leave it so.
-  if (prUrl) {
-    current.prUrl = prUrl;
+  try {
+    const current: CurrentRun = {
+      taskId: task.id,
+      issueNumber: task.issueNumber,
+      agentId: handle.agentId,
+      runId: handle.runId,
+      startedAt,
+      prUrl: null,
+      ...(worker.runsEndWithProcess ? { pid: process.pid } : {}),
+    };
     state.writeRun(current);
-    // An issue marked for a backport gets a PR marked for one: the target repo's copy runs on a labelled merge.
-    await addPrLabels(repoSlug(config), prUrl, [config.labels.factoryPr, ...backportLabelOn(config, task.labels)]);
-  }
-  const ci = prUrl ? await greenChecks(config, worker, handle, prUrl) : null;
-  const usage = (await worker.usage(handle.agentId)) ?? null;
 
-  if (!prUrl) {
-    // The agent finished without a PR: it judged the issue not buildable as
-    // scoped, or could not finish it. Either way the groom verdict is refuted
-    // by the one test that counts, so it is retracted along with the report —
-    // leaving the label would hand the same issue to the next selector.
-    log(`no PR opened for #${task.issueNumber}; retracting the groom verdict and relaying the agent's report`);
-    await ctx.source.recordFailedAttempt(task,
-      `Agent's report:\n\n${result.resultText.trim() || '_(the agent gave no report)_'}`);
-    await ctx.source.markFinished(task);
-  } else {
-    const pause = pauseNote(config);
-    const red = ci?.checks === 'red' ? ' CI is still failing on it; the implementer could not or would not make it green, and says why on the PR.' : '';
-    await commentOnIssue(repoSlug(config), task.issueNumber, factoryComment(
-      `🏭 The factory opened ${prUrl} for this issue. It is awaiting human review; ${pause}.${red}`));
-    log(`done: ${prUrl} awaits human review (checks ${ci?.checks}); ${pause}.`);
-  }
+    const result = await worker.awaitResult(handle);
+    if (result.status !== 'FINISHED') {
+      throw new Error(`run ended with status ${result.status}: ${result.resultText.slice(0, 300) || worker.opaqueRunNote(handle)}`);
+    }
 
-  ctx.telemetry.append({
-    type: 'run',
-    taskId: task.id,
-    issueNumber: task.issueNumber,
-    issueTitle: task.title,
-    worker: config.worker.kind,
-    model: config.worker.model,
-    agentId: handle.agentId,
-    ...(selectorAgentId === undefined ? {} : { selectorAgentId }),
-    startedAt,
-    finishedAt: new Date().toISOString(),
-    outcome: prUrl ? 'pr-opened' : 'no-pr',
-    prUrl,
-    usage,
-    selectorUsage,
-    durationMs: Date.now() - Date.parse(startedAt),
-    ...(ci ?? {}),
-  });
-  state.clearRun(task.id);
-  return prUrl;
+    const prUrl = await openedPr(config, result);
+    // Labelled before the CI wait, not after: an unlabelled PR is one the review
+    // phase would take for someone else's, and a crash mid-wait would leave it so.
+    if (prUrl) {
+      current.prUrl = prUrl;
+      state.writeRun(current);
+      // An issue marked for a backport gets a PR marked for one: the target repo's copy runs on a labelled merge.
+      await addPrLabels(repoSlug(config), prUrl, [config.labels.factoryPr, ...backportLabelOn(config, task.labels)]);
+    }
+    const ci = prUrl ? await greenChecks(config, worker, handle, prUrl) : null;
+    const usage = (await worker.usage(handle.agentId)) ?? null;
+
+    if (!prUrl) {
+      // The agent finished without a PR: it judged the issue not buildable as
+      // scoped, or could not finish it. Either way the groom verdict is refuted
+      // by the one test that counts, so it is retracted along with the report —
+      // leaving the label would hand the same issue to the next selector.
+      log(`no PR opened for #${task.issueNumber}; retracting the groom verdict and relaying the agent's report`);
+      await ctx.source.recordFailedAttempt(task,
+        `Agent's report:\n\n${result.resultText.trim() || '_(the agent gave no report)_'}`);
+      await ctx.source.markFinished(task);
+    } else {
+      const pause = pauseNote(config);
+      const red = ci?.checks === 'red' ? ' CI is still failing on it; the implementer could not or would not make it green, and says why on the PR.' : '';
+      await commentOnIssue(repoSlug(config), task.issueNumber, factoryComment(
+        `🏭 The factory opened ${prUrl} for this issue. It is awaiting human review; ${pause}.${red}`));
+      log(`done: ${prUrl} awaits human review (checks ${ci?.checks}); ${pause}.`);
+    }
+
+    ctx.telemetry.append({
+      type: 'run',
+      taskId: task.id,
+      issueNumber: task.issueNumber,
+      issueTitle: task.title,
+      worker: workerKindFor(worker, handle.agentId, config),
+      model: config.worker.model,
+      agentId: handle.agentId,
+      ...(selectorAgentId === undefined ? {} : { selectorAgentId }),
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      outcome: prUrl ? 'pr-opened' : 'no-pr',
+      prUrl,
+      usage,
+      selectorUsage,
+      durationMs: Date.now() - Date.parse(startedAt),
+      ...(ci ?? {}),
+    });
+    state.clearRun(task.id);
+    return prUrl;
+  } finally {
+    // The pipeline is over; its machine goes.
+    await worker.done?.(handle);
+  }
 }
 
 /** How long the pipeline waits for a PR's CI before treating it as unsettled. */
@@ -2595,7 +2695,7 @@ async function failRun(ctx: FactoryContext, worker: CodingWorker, task: Task, er
     taskId: task.id,
     issueNumber: task.issueNumber,
     issueTitle: task.title,
-    worker: ctx.config.worker.kind,
+    worker: workerKindFor(worker, current?.agentId ?? '', ctx.config),
     model: ctx.config.worker.model,
     agentId: current?.agentId ?? 'unknown',
     startedAt: current?.startedAt ?? new Date().toISOString(),

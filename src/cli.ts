@@ -399,4 +399,15 @@ async function main(): Promise<void> {
 main().catch((err) => {
   console.error(`fatal: ${(err as Error).message}`);
   process.exitCode = 1;
+}).finally(() => {
+  // The tick must never linger after its work is done: a local worker's open
+  // host or child process keeps the Node event loop alive, and the tick's
+  // finally closes them — but a close that hangs, or a handle nothing closed,
+  // would leave the process running past its work the way Dec 1's tick sat
+  // silent for 5h47m. Once main settles, a timer ends the process ten seconds
+  // later, whatever is still holding the loop open. The timer is unref'd, so
+  // a process with nothing left exits at once, and ten seconds is enough for
+  // stdout to flush.
+  const watchdog = setTimeout(() => process.exit(process.exitCode ?? 0), 10_000);
+  watchdog.unref();
 });

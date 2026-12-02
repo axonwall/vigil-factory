@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { DepsRecord, EnvRecord, GoalRecord, GroomRecord, OutcomeRecord, ReviewRecord, RunRecord, SecurityRecord, SimplifyRecord, TelemetryRecord } from './types.ts';
+import type { DepsRecord, EnvRecord, GoalRecord, GroomRecord, OutcomeRecord, ReviewRecord, RunRecord, SecurityRecord, SimplifyRecord, TelemetryRecord, WorkerSwitchRecord } from './types.ts';
 
 export class Telemetry {
   private readonly file: string;
@@ -56,5 +56,9 @@ export class Telemetry {
 
   goalPasses(): GoalRecord[] {
     return this.readAll().filter((r): r is GoalRecord => r.type === 'goal');
+  }
+
+  workerSwitches(): WorkerSwitchRecord[] {
+    return this.readAll().filter((r): r is WorkerSwitchRecord => r.type === 'worker-switch');
   }
 }
