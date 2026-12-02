@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  AGY_SUCCESS_STATUS, agyApiKey, agyArgs, agyFailed, agyJsonSchema, modelHasEffortSuffix, parseAgyJsonl, prFromResponse, usageFromAgy,
+  AGY_SUCCESS_STATUS, agyApiKey, agyArgs, agyFailed, agyFailureKind, agyJsonSchema, modelHasEffortSuffix, parseAgyJsonl, prFromResponse, usageFromAgy,
 } from '../src/antigravityWorker.ts';
 
 const REPO_URL = 'https://github.com/o/r';
@@ -160,5 +160,28 @@ describe('agyApiKey', () => {
     expect(agyApiKey()).toBe('second');
     process.env['GEMINI_API_KEY'] = 'first';
     expect(agyApiKey()).toBe('first');
+  });
+});
+
+describe('agyFailureKind', () => {
+  it('a child that never ran is a launch failure', () => {
+    expect(agyFailureKind({ code: null, signal: null }, null)).toBe('launchError');
+    expect(agyFailureKind({ code: null, signal: null }, 'spawn agy ENOENT')).toBe('launchError');
+  });
+
+  it('an auth-shaped run-level error is authRequired', () => {
+    expect(agyFailureKind({ code: 1, signal: null }, 'authentication failed: invalid API key')).toBe('authRequired');
+    expect(agyFailureKind({ code: 1, signal: null }, 'request unauthorized (401)')).toBe('authRequired');
+    expect(agyFailureKind({ code: 1, signal: null }, 'not authenticated; run agy login')).toBe('authRequired');
+  });
+
+  it('a run the agent fumbled carries no kind — a hard task is not a dead machine', () => {
+    expect(agyFailureKind({ code: 1, signal: null }, 'tool "edit" failed: file not found')).toBeUndefined();
+    expect(agyFailureKind({ code: 1, signal: null }, null)).toBeUndefined();
+    expect(agyFailureKind({ code: 0, signal: null }, null)).toBeUndefined();
+  });
+
+  it('auto-denied actions are not auth: the agent was refused a permission, not a login', () => {
+    expect(agyFailureKind({ code: 1, signal: null }, 'some actions were denied by the permission system')).toBeUndefined();
   });
 });

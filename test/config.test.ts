@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { agentCredentials, epicGroomModel, goalModel, loadConfig, loadVerification, reviewModel } from '../src/config.ts';
+import { agentCredentials, epicGroomModel, goalModel, loadConfig, loadVerification, reviewModel, workerChain } from '../src/config.ts';
 import { isolatedRunner } from '../src/controller.ts';
 
 function configDir(worker: Record<string, unknown>, groom: Record<string, unknown> = {}, rest: Record<string, unknown> = {}): string {
@@ -313,5 +313,40 @@ describe('ephemeral runners', () => {
     expect(isolatedRunner(loadConfig(configDir({}))) ).toBe(false);
     expect(isolatedRunner(loadConfig(configDir({ containers: true })))).toBe(true);
     expect(isolatedRunner(loadConfig(configDir({ ephemeral: true })))).toBe(true);
+  });
+});
+
+describe('worker fallbacks', () => {
+  it('muse-code falls back to antigravity by default; anything else has no fallback until one is configured', () => {
+    expect(loadConfig(configDir({ kind: 'muse-code' })).worker.fallbacks).toEqual(['antigravity']);
+    expect(workerChain(loadConfig(configDir({ kind: 'muse-code' })))).toEqual(['muse-code', 'antigravity']);
+    expect(loadConfig(configDir({ kind: 'cursor' })).worker.fallbacks).toEqual([]);
+    expect(workerChain(loadConfig(configDir({ kind: 'cursor' })))).toEqual(['cursor']);
+    expect(loadConfig(configDir({ kind: 'antigravity' })).worker.fallbacks).toEqual([]);
+  });
+
+  it('an explicit list is read as written, in order', () => {
+    const config = loadConfig(configDir({ kind: 'muse-code', fallbacks: ['claude-code', 'antigravity'] }));
+    expect(config.worker.fallbacks).toEqual(['claude-code', 'antigravity']);
+    expect(workerChain(config)).toEqual(['muse-code', 'claude-code', 'antigravity']);
+  });
+
+  it('the default follows the effective kind: a FACTORY_WORKER override does not inherit muse-code\'s fallback', () => {
+    const prev = process.env['FACTORY_WORKER'];
+    process.env['FACTORY_WORKER'] = 'antigravity';
+    try {
+      expect(loadConfig(configDir({ kind: 'muse-code' })).worker.fallbacks).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env['FACTORY_WORKER']; else process.env['FACTORY_WORKER'] = prev;
+    }
+  });
+
+  it('refuses a fallback that is not a worker, is the primary, cannot run a phase, or is listed twice', () => {
+    expect(() => loadConfig(configDir({ kind: 'muse-code', fallbacks: ['codex'] }))).toThrow(/worker\.kind must be one of/);
+    expect(() => loadConfig(configDir({ kind: 'muse-code', fallbacks: ['muse-code'] }))).toThrow(/must not include the primary worker/);
+    expect(() => loadConfig(configDir({ kind: 'muse-code', fallbacks: ['muse-queue'] }))).toThrow(/cannot include muse-queue/);
+    expect(() => loadConfig(configDir({ kind: 'muse-code', fallbacks: ['eluvix'] }))).toThrow(/cannot include eluvix/);
+    expect(() => loadConfig(configDir({ kind: 'muse-code', fallbacks: ['antigravity', 'antigravity'] }))).toThrow(/lists antigravity twice/);
+    expect(() => loadConfig(configDir({ kind: 'muse-code', fallbacks: 'antigravity' }))).toThrow(/must be an array/);
   });
 });

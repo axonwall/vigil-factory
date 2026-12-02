@@ -1140,6 +1140,26 @@ to. Everything else — prompts, phases, labels, telemetry — is the same eithe
   it. The environment phase stays cursor-only: it maintains `.cursor/environment.json` for
   Cursor VMs, and the new workers inherit that skip as-is.
 
+  **Fallbacks.** `worker.fallbacks` names the runtimes, in order, that take over when the
+  primary fails *machine-wide*: the first session failing with an auth, launch, config,
+  environment, model, or host error (`authRequired`, `launchError`, and the rest of the
+  machine-wide kinds in `src/fallback.ts`), or a `check()` that failed while building the
+  chain. The remaining phases start on the next worker; a phase already running finishes
+  on the one that started it, and a session's follow-ups stay on its own worker. A
+  prompt-specific failure — the agent fumbled, the turn hit its step limit — never
+  switches: the same work would fail the same way elsewhere. Default: `muse-code` falls
+  back to `antigravity`, anything else has no fallback until one is configured; a runtime
+  that cannot run a phase on its own (`muse-queue`, `eluvix`) cannot be a fallback. When
+  the chain is exhausted the tick ends cleanly instead of burning sessions on a dead
+  machine: new starts throw at once, every switch is recorded in telemetry
+  (`worker-switch`), and the tick closes every session it opened and exits — a heartbeat
+  line every five minutes while a phase waits, and a force-exit ten seconds after main
+  settles, so a silent stall is visible and a finished tick cannot linger. (Dec 1 2026:
+  nine muse-code sessions failed in ~0.1s each on a dead machine, and the tick then sat
+  silent for 5h47m until the job timeout killed it, with seven hosts orphaned — the
+  failure detail was discarded by the worker, the sessions were never closed, and nothing
+  forced the process out.)
+
 `worker.model` is written once, in Cursor's shape, and translated for Claude Code:
 `params.context: "1m"` becomes the `[1m]` suffix and `params.effort` becomes `--effort`;
 `thinking` is dropped (Claude Code has no flag for it). For `muse-code` the model id is

@@ -24,6 +24,14 @@ export interface FactoryConfig {
      *  FACTORY_WORKER environment variable overrides it for one run, which is
      *  how a tick falls back when the Cursor account is out of usage. */
     kind: WorkerKind;
+    /** Fallback workers, in order, tried when the primary fails machine-wide
+     *  (see fallback.ts): the tick switches to the next one for the rest of
+     *  the tick. Default: muse-code falls back to antigravity — the two
+     *  local runtimes on a runner — and anything else has no fallback until
+     *  one is configured. A runtime that cannot run a phase on its own
+     *  (muse-queue hands work to a human; eluvix is a stub) cannot be a
+     *  fallback, and neither can the primary kind itself. */
+    fallbacks: WorkerKind[];
     /** Model for either worker. Written in Cursor's shape — `id` plus
      *  `params` — and translated for Claude Code (see modelArgs). */
     model: ModelSpec | null;
@@ -290,6 +298,32 @@ export function loadConfig(root: string = projectRoot): FactoryConfig {
   // An empty FACTORY_WORKER is "as configured": Actions passes the dispatch
   // input through even when nobody set it.
   config.worker.kind = workerKind(process.env['FACTORY_WORKER']?.trim() || config.worker.kind || 'cursor');
+  // The fallback chain: which runtimes take over, in order, when the primary
+  // fails machine-wide. The default follows the effective kind — a
+  // FACTORY_WORKER override to antigravity does not inherit muse-code's
+  // fallback — unless the config names one explicitly.
+  if (config.worker.fallbacks === undefined) {
+    config.worker.fallbacks = config.worker.kind === 'muse-code' ? ['antigravity'] : [];
+  }
+  const fallbacks = config.worker.fallbacks;
+  if (!Array.isArray(fallbacks)) {
+    throw new Error(`worker.fallbacks must be an array of worker kinds, got ${JSON.stringify(fallbacks)}`);
+  }
+  const validatedFallbacks: WorkerKind[] = [];
+  for (const fb of fallbacks) {
+    const kind = workerKind(fb);
+    if (kind === config.worker.kind) {
+      throw new Error(`worker.fallbacks must not include the primary worker ${config.worker.kind}`);
+    }
+    if (kind === 'muse-queue' || kind === 'eluvix') {
+      throw new Error(`worker.fallbacks cannot include ${kind}: it cannot run a phase on its own`);
+    }
+    if (validatedFallbacks.includes(kind)) {
+      throw new Error(`worker.fallbacks lists ${kind} twice`);
+    }
+    validatedFallbacks.push(kind);
+  }
+  config.worker.fallbacks = validatedFallbacks;
   config.worker.models ??= {};
   // Likewise an empty FACTORY_MODEL: the configured model stands.
   const modelName = process.env['FACTORY_MODEL']?.trim();
@@ -486,6 +520,12 @@ export function backportLabelOn(config: FactoryConfig, issueLabels: string[]): s
 }
 
 const WORKER_KINDS: readonly WorkerKind[] = ['cursor', 'claude-code', 'muse-code', 'muse-queue', 'antigravity', 'eluvix'];
+
+/** The worker chain for a tick, primary first: the order the fallback worker
+ *  tries runtimes in. */
+export function workerChain(config: FactoryConfig): WorkerKind[] {
+  return [config.worker.kind, ...config.worker.fallbacks];
+}
 
 function workerKind(value: unknown): WorkerKind {
   if (typeof value === 'string' && (WORKER_KINDS as readonly string[]).includes(value)) return value as WorkerKind;

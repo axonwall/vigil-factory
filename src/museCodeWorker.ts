@@ -35,7 +35,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 
-import { MuseClient } from '@muse-code/sdk';
+import { MuseClient, isLaunchFailure } from '@muse-code/sdk';
+import type { TurnOutcome } from '@muse-code/sdk';
 import {
   Gate, prUrlIn, sumUsage,
 } from './claudeCodeWorker.ts';
@@ -59,36 +60,62 @@ const NO_PR_RESUME_NOTE = 'Your turn ended without a pull request. This session 
  * The slice of the SDK this worker uses, written structurally so tests can
  * drive the worker with a fake host: no credentials, no `muse` binary. The
  * real `MuseClient`/`Session` satisfy these shapes.
+ *
+ * The outcome is the SDK's own `TurnOutcome`: the `completed` member's params
+ * are `TurnCompletedParams`, which carry the failure detail (`error`, with its
+ * kind and message, and the runtime's free-text `reason`) that a failed turn
+ * is diagnosed from. An earlier shape typed `params` as `unknown` and read
+ * only the terminal and duration, so every failure reached the log as "Muse
+ * Code gave no reason" — the detail was in the outcome and was thrown away.
+ * The fake host in tests builds complete `TurnCompletedParams`; see
+ * test/museCodeWorker.test.ts.
  */
 export interface MuseRunResultLike {
-  /** The SDK's TurnOutcome, structurally: `kind` plus whatever params the
-   *  terminal carried. `params` stays `unknown` because the union's members
-   *  share no properties — a narrower shape would not accept the real SDK
-   *  result. Read the terminal with `turnTerminalOf`. */
-  outcome: { kind: string; params?: unknown };
+  /** The SDK's TurnOutcome: `kind` plus the params the terminal carried. */
+  outcome: TurnOutcome;
   finalText: string | undefined;
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number } | undefined;
 }
 
 /** The turn's terminal (`completed` | `failed` | `cancelled`), when the
  *  outcome carried one. */
-export function turnTerminalOf(outcome: MuseRunResultLike['outcome']): string | undefined {
-  const params = outcome.params;
-  if (typeof params === 'object' && params !== null && 'terminal' in params) {
-    const terminal = (params as { terminal?: unknown }).terminal;
-    return typeof terminal === 'string' ? terminal : undefined;
-  }
-  return undefined;
+export function turnTerminalOf(outcome: TurnOutcome): string | undefined {
+  return outcome.kind === 'completed' ? outcome.params.terminal : undefined;
 }
 
 /** The turn's duration in ms, when the outcome carried one. */
-export function turnDurationMsOf(outcome: MuseRunResultLike['outcome']): number | undefined {
-  const params = outcome.params;
-  if (typeof params === 'object' && params !== null && 'durationMs' in params) {
-    const ms = (params as { durationMs?: unknown }).durationMs;
-    return typeof ms === 'number' ? ms : undefined;
-  }
-  return undefined;
+export function turnDurationMsOf(outcome: TurnOutcome): number | undefined {
+  return outcome.kind === 'completed' ? outcome.params.durationMs : undefined;
+}
+
+/** The settled turn failure, as the SDK's `TurnError` carries it: the
+ *  failure class, the human-readable text, and whether resubmitting the same
+ *  input may succeed. Present only on a `completed` outcome whose terminal
+ *  is `failed` (a synthesized host-death terminal carries `reason` instead). */
+export interface TurnFailureDetail {
+  kind: string;
+  message: string;
+  retryable: boolean;
+  requestDenied?: boolean;
+}
+
+export function turnErrorOf(outcome: TurnOutcome): TurnFailureDetail | undefined {
+  if (outcome.kind !== 'completed') return undefined;
+  const error = outcome.params.error;
+  if (!error) return undefined;
+  return {
+    kind: error.kind,
+    message: error.message,
+    retryable: error.retryable,
+    ...(error.requestDenied !== undefined ? { requestDenied: error.requestDenied } : {}),
+  };
+}
+
+/** The runtime's free-text terminal reason, verbatim. Display and diagnostics
+ *  only — never branched on. Present on a failed terminal the host-death
+ *  synthesis wrote, and alongside `error` on a runtime failure. */
+export function turnReasonOf(outcome: TurnOutcome): string | undefined {
+  return outcome.kind === 'completed' ? outcome.params.reason : undefined;
 }
 
 export interface MuseSessionLike {
@@ -188,14 +215,34 @@ export function usageFromMuse(usage: NonNullable<MuseRunResultLike['usage']>): T
  * A turn's terminal state, from the SDK's outcome. A failed or cancelled turn
  * still resolves (the README says so); the outcome is what tells. `completed`
  * with a `failed` terminal is a run that ended, not one that finished.
+ *
+ * The reason carries the failure detail when the outcome has it — the error
+ * kind and message, and the runtime's free-text reason — so a failed turn is
+ * diagnosable from the log line alone. `failureKind` carries the same kind
+ * machine-readably for the fallback worker, and `failureMessage` the same
+ * message: they tell a dead machine (`authRequired`, `launchError`, …) from
+ * a hard task. A turn that never launched reads as such: `isLaunchFailure`
+ * is the SDK's own wire marker for it (terminal `failed`, `error.kind`
+ * `launchError`, no `turn/started`).
  */
-export function turnStatus(result: MuseRunResultLike): { status: 'FINISHED' | 'ERROR' | 'CANCELLED'; reason?: string } {
+export function turnStatus(result: MuseRunResultLike): { status: 'FINISHED' | 'ERROR' | 'CANCELLED'; reason?: string; failureKind?: string; failureMessage?: string } {
   const { kind } = result.outcome;
   const terminal = turnTerminalOf(result.outcome);
   if (kind === 'completed') {
     if (terminal === 'completed') return { status: 'FINISHED' };
     if (terminal === 'cancelled') return { status: 'CANCELLED', reason: 'turn cancelled' };
-    return { status: 'ERROR', reason: `turn ended ${terminal ?? 'failed'}` };
+    const error = turnErrorOf(result.outcome);
+    const reasonText = turnReasonOf(result.outcome);
+    const detail = error
+      ? `${error.kind}: ${error.message}`
+      : reasonText ?? undefined;
+    const launched = isLaunchFailure(result.outcome) ? '; turn never launched' : '';
+    const retryable = error && !error.retryable ? '; not retryable' : '';
+    return {
+      status: 'ERROR',
+      reason: `turn ended ${terminal ?? 'failed'}${detail ? ` (${detail})` : ''}${launched}${retryable}`,
+      ...(error ? { failureKind: error.kind, failureMessage: error.message } : {}),
+    };
   }
   if (kind === 'unqueued') return { status: 'CANCELLED', reason: 'turn was unqueued before it ran' };
   return { status: 'ERROR', reason: `turn ended without a terminal (${kind})` };
@@ -412,10 +459,13 @@ export class MuseCodeWorker implements CodingWorker {
     const result = outcome.result;
     const usage = result.usage ? usageFromMuse(result.usage) : null;
     if (usage) session.usage.push(usage);
-    const { status, reason } = turnStatus(result);
+    const { status, reason, failureKind, failureMessage } = turnStatus(result);
     const resultText = result.finalText ?? '';
     if (status !== 'FINISHED') {
-      this.log(`muse session ${handle.agentId} ended: ${reason ?? status}`);
+      // The reason already carries the error kind and message; the final
+      // text, when the turn left any, is the last thing the agent said.
+      const snippet = resultText.trim() ? ` — final text: ${resultText.trim().slice(0, 200)}` : '';
+      this.log(`muse session ${handle.agentId} ended: ${reason ?? status}${snippet}`);
     }
 
     if (status === 'FINISHED' && session.expectsPr && !prUrlIn(resultText, this.opts.repoUrl) && run.noPrResumes < MAX_NO_PR_RESUMES) {
@@ -456,6 +506,10 @@ export class MuseCodeWorker implements CodingWorker {
       prUrl: session.expectsPr || session.prUrl ? prUrlIn(resultText, this.opts.repoUrl) : undefined,
       durationMs: turnDurationMsOf(result.outcome) ?? Date.now() - run.startedAt,
       ...(run.wrappedUp ? { overBudget: true } : {}),
+      // The machine-readable failure class, when the turn failed at the
+      // machinery level: what the fallback worker switches on.
+      ...(failureKind ? { failureKind } : {}),
+      ...(failureMessage ? { failureMessage: failureMessage.slice(0, 300) } : {}),
     };
   }
 
@@ -479,6 +533,23 @@ export class MuseCodeWorker implements CodingWorker {
     await session.client.close().catch(() => {});
     this.sessions.delete(handle.agentId);
     this.log(`closed muse session ${handle.agentId}`);
+  }
+
+  /**
+   * Close every session this worker still holds, whatever phase opened it.
+   * The tick calls this in a `finally` after the phases: a session the
+   * controller never `done()`d — a groom, a simplify pass, a goal pass, a
+   * pipeline — holds its `muse serve` host open, and an open host's stdio
+   * pipes keep the Node event loop alive, so the tick process can never exit
+   * (Dec 1 2026: nine sessions launched, two closed, seven hosts orphaned,
+   * the tick silent for 5h47m until the job timeout killed it). Closing here
+   * is belt-and-braces beside the per-phase `done()`; it must never throw.
+   */
+  async closeAll(): Promise<void> {
+    const sessions = [...this.sessions.values()];
+    await Promise.all(sessions.map((s) => s.client.close().catch(() => {})));
+    this.sessions.clear();
+    if (sessions.length > 0) this.log(`closed ${sessions.length} muse session(s)`);
   }
 
   opaqueRunNote(handle: RunHandle): string {

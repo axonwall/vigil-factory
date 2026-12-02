@@ -65,6 +65,20 @@ export interface RunResult {
   /** The run used its whole budget, and this is what its last, wrap-up turn
    *  left: where a worker grants one instead of throwing RunBudgetExceeded. */
   overBudget?: boolean;
+  /** The machine-readable failure class, when the run failed at the machinery
+   *  level rather than in the work: the turn error kind a worker could name
+   *  (muse-code: the SDK's TurnErrorKind, e.g. `authRequired`;
+   *  antigravity: `launchError` for a binary that never started,
+   *  `authRequired` for an auth-shaped failure). Absent when the run finished,
+   *  was cancelled, or failed in a way the worker could not classify — a
+   *  prompt-specific failure never carries one. The fallback worker reads
+   *  this to tell a dead machine from a hard task. */
+  failureKind?: string;
+  /** The human-readable failure text for `failureKind`, when the worker
+   *  could name one (the turn error's message, or the run-level error). The
+   *  fallback worker records it in the switch record; the log line carries
+   *  the same text. */
+  failureMessage?: string;
 }
 
 export interface TokenUsage {
@@ -115,6 +129,14 @@ export interface CodingWorker {
   /** The factory is finished with this agent and will send it nothing more: a
    *  local worker frees what the agent held, its container included. */
   done?(handle: RunHandle): Promise<void>;
+  /** Close every session this worker still holds, whatever phase opened it.
+   *  The tick calls this in a `finally` after the phases: a session the
+   *  controller never `done()`d holds its host or child process open, and an
+   *  open process keeps the tick's event loop alive, so the tick can never
+   *  exit. Belt-and-braces beside the per-phase `done()`; it must never
+   *  throw. Absent on workers with nothing local to close (a cloud worker's
+   *  runs live on its API, not in this process). */
+  closeAll?(): Promise<void>;
 }
 
 export interface StartOptions {
@@ -380,7 +402,23 @@ export interface GoalRecord extends AgentPass {
   failureReason?: string;
 }
 
-export type TelemetryRecord = RunRecord | GroomRecord | OutcomeRecord | EnvRecord | SimplifyRecord | ReviewRecord | DepsRecord | SecurityRecord | GoalRecord;
+/**
+ * One worker fallback inside a tick: the primary failed machine-wide and the
+ * remaining phases moved to the next worker in the chain. Not an agent pass —
+ * no agent ran — so it carries none of AgentPass's fields. The tick writes
+ * one per switch, in order; a tick with no switch writes none.
+ */
+export interface WorkerSwitchRecord {
+  type: 'worker-switch';
+  from: WorkerKind;
+  to: WorkerKind;
+  /** What failed, in the failing worker's own words: the error kind and the
+   *  first line of its message. */
+  reason: string;
+  at: string;
+}
+
+export type TelemetryRecord = RunRecord | GroomRecord | OutcomeRecord | EnvRecord | SimplifyRecord | ReviewRecord | DepsRecord | SecurityRecord | GoalRecord | WorkerSwitchRecord;
 
 // --- Pipeline state for crash detection ---
 
