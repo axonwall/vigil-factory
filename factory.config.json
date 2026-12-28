@@ -1,8 +1,8 @@
 {
   "repo": {
-    "owner": "Vigil-SOC",
-    "name": "vigil",
-    "url": "https://github.com/Vigil-SOC/vigil"
+    "owner": "axonwall",
+    "name": "axonwall",
+    "url": "https://github.com/axonwall/axonwall"
   },
   "worker": {
     "kind": "cursor",
@@ -50,12 +50,7 @@
     "containers": true,
     "pollIntervalSeconds": 30,
     "maxRunMinutes": 90,
-    "agentEnv": [
-      {
-        "name": "OPENROUTER_API_KEY",
-        "description": "OpenRouter API key, for any run of the target repo against a real model (hunts, Ask, triage). Every live LLM test uses `anthropic/claude-haiku-5.5` with reasoning effort high, nothing else. In this repo Bifrost fronts every model and the environment does not start it: `docker compose -f infra/docker/docker-compose.yml up -d bifrost`, then POST /api/providers {\"provider\":\"openrouter\"} and POST /api/providers/openrouter/keys with the key as `value` and `models: [\"*\"]` (an empty models list routes nothing). Address the model as `openrouter/anthropic/claude-haiku-5.5`; on a direct OpenAI-style call pass `\"reasoning\": {\"effort\": \"high\"}`. In Vigil, point Settings → AI Config (or the `ai_model_configs` rows) at that model on an `openrouter` provider. Until Vigil prices OpenRouter-routed Claude ids (Vigil-SOC/vigil#1931), its agent budget treats these calls as unpriced and parks a hunt after its first iteration: a run that stops there with reason `unpriced` is that, not your change. Do not fall back to Gemini, Vertex or another model."
-      }
-    ]
+    "agentEnv": []
   },
   "labels": {
     "factoryPr": "factory",
@@ -69,17 +64,17 @@
     "epic": "type:epic",
     "blocker": "factory:blocker",
     "securityPr": "factory:security",
-    "draft": "factory:draft"
+    "draft": "factory:draft",
+    "grooming": "factory:grooming",
+    "reviewing": "factory:reviewing",
+    "goal": "factory:goal"
   },
   "groom": {
     "maxPerTick": 5,
     "principlesFile": "principles.md",
-    "backport": {
-      "label": "backport",
-      "branch": "release/*"
-    },
     "refileRepos": [
-      "Vigil-SOC/vigil-assured"
+      "axonwall/spec",
+      "axonwall/myelin"
     ]
   },
   "selector": {
@@ -111,6 +106,12 @@
   "assignedIssues": {
     "groom": true,
     "implement": false
+  },
+  "tests": {
+    "keep": true
+  },
+  "verify": {
+    "file": "verify.md"
   },
   "telemetryDir": "telemetry",
   "staleRunHours": 24,

@@ -1,18 +1,18 @@
-# Vigil Factory
+# Axonwall Factory (vigil-factory fork)
 
-The software factory the Vigil team uses to build [Vigil](https://github.com/Vigil-SOC/vigil).
+The software factory configured to build [Axonwall](https://github.com/axonwall/axonwall).
 
 An open-source project gets more feedback than its maintainers can act on, and the
-gap widens as the project grows. Vigil Factory is how we keep up with it: agents
+gap widens as the project grows. This factory is how we keep up with it: agents
 groom every issue, build what is worth building, and review every pull request the
 community opens. It is opinionated about how they do that. The main opinion is that a
-change is proven by running it, so an agent starts the app and exercises its change
-through the real entry point before calling the work done, and does not lean on
-review alone.
+change is proven by running it, so an agent verifies its change through the repo's
+real checks before calling the work done, and does not lean on review alone.
 
-The engine works with any GitHub repository. What makes this copy Vigil's is two
-files: `factory.config.json`, which points it at `Vigil-SOC/vigil`, and
-`principles.md`, which says what Vigil is and what is worth building for it.
+The engine works with any GitHub repository. What makes this copy Axonwall's is three
+files: `factory.config.json`, which points it at `axonwall/axonwall`,
+`principles.md`, which says what Axonwall is and what is worth building for it, and
+`verify.md`, which defines how changes are verified.
 
 <p align="center"><img src="docs/flow.svg" alt="Issues are groomed, implemented, and looped through CI until green, then merged by a person; environment, review, deps, security and simplify run alongside every tick." width="100%"></p>
 
